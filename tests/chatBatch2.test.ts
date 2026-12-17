@@ -45,6 +45,61 @@ const codeOf = (fn: () => unknown): string => {
 const texts = (r: { messages: { text: string }[] }): string[] => r.messages.map((m) => m.text)
 const sleep = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms))
 
+describe('第 B2 批：合批窗口与私聊回复兜底', () => {
+  it('同一读者键两个并发 receive 带 batchMs：后读的拿到空结果时继续等，不误报 timed_out', async () => {
+    const s = store()
+    const p1 = s.receive('a_bob', { channels: ['general'], timeoutMs: 3000, batchMs: 120 })
+    const p2 = s.receive('a_bob', { channels: ['general'], timeoutMs: 3000, batchMs: 120 })
+    await sleep(20)
+    s.send(ALICE, { text: '一' })
+    const first = await Promise.race([p1, p2])
+    expect(texts(first)).toEqual(['一'])
+    expect(first.timed_out).toBeUndefined()
+    await sleep(300)
+    s.send(ALICE, { text: '二' })
+    const [r1, r2] = await Promise.all([p1, p2])
+    const all = [...texts(r1), ...texts(r2)].sort()
+    expect(all).toEqual(['一', '二'])
+    expect(r1.timed_out).toBeUndefined()
+    expect(r2.timed_out).toBeUndefined()
+  })
+
+  it('并发 receive 后读的那个到期限仍只报一次 timed_out，不会空转超过期限', async () => {
+    const s = store()
+    const t0 = Date.now()
+    const p1 = s.receive('a_bob', { channels: ['general'], timeoutMs: 600, batchMs: 120 })
+    const p2 = s.receive('a_bob', { channels: ['general'], timeoutMs: 600, batchMs: 120 })
+    await sleep(20)
+    s.send(ALICE, { text: '只有一条' })
+    const [r1, r2] = await Promise.all([p1, p2])
+    expect([...texts(r1), ...texts(r2)]).toEqual(['只有一条'])
+    expect([r1, r2].filter((r) => r.timed_out).length).toBe(1)
+    expect(Date.now() - t0).toBeLessThan(1500)
+  })
+
+  it('AI 回复私聊必须私聊回对方：不带 to、或 to 成第三方都拒发，且不落任何消息', () => {
+    const s = store()
+    const dm = s.send(BOB, { text: '悄悄话', to: 'Alice' })
+    const count = (): number => s.list({ channel: 'general', viewer: 'user', limit: 500 }).length
+    const before = count()
+    expect(codeOf(() => s.send(ALICE, { text: '公开回', replyTo: dm.id }))).toBe('INVALID_ARGS')
+    expect(codeOf(() => s.send(ALICE, { text: '转给第三方', replyTo: dm.id, to: 'Claude Code' }))).toBe('INVALID_ARGS')
+    expect(count()).toBe(before)
+    const ok = s.send(ALICE, { text: '私聊回', replyTo: dm.id, to: 'Bob' })
+    expect(ok.to).toBe('a_bob')
+    // 自己发出的私聊，回复时也只能发给原来的对方
+    expect(codeOf(() => s.send(BOB, { text: '补一句', replyTo: dm.id }))).toBe('INVALID_ARGS')
+    expect(s.send(BOB, { text: '补一句', replyTo: dm.id, to: 'Alice' }).to).toBe('a_alice')
+  })
+
+  it('用户私聊 AI：AI 回复只能 to=user', () => {
+    const s = store()
+    const dm = s.send({ kind: 'user', id: 'user', name: '用户' }, { text: '用户私聊', to: 'Alice' })
+    expect(codeOf(() => s.send(ALICE, { text: '公开回', replyTo: dm.id }))).toBe('INVALID_ARGS')
+    expect(s.send(ALICE, { text: '私聊回', replyTo: dm.id, to: 'user' }).to).toBe('user')
+  })
+})
+
 describe('已读位置按读者分开（第 11 条）', () => {
   it('读者键：主连接就是成员 id，副连接是「id#读者名」；名字不合法的当主连接', () => {
     expect(chatReaderKey('a_bob')).toBe('a_bob')
@@ -67,7 +122,7 @@ describe('已读位置按读者分开（第 11 条）', () => {
     expect(texts(s.read(PROXY))).toEqual([])
   })
 
-  it('主连接读过的，副连接也算读过；副连接第一次用就从主连接的位置起步', () => {
+  it('副连接第一次用从主连接已确认位置起步，初始化后各自独立推进（T-47）', () => {
     const s = store()
     s.send(ALICE, { text: '一' })
     s.send(ALICE, { text: '二' })
@@ -76,10 +131,12 @@ describe('已读位置按读者分开（第 11 条）', () => {
     expect(s.unread(PROXY).unread).toBe(0)
     s.send(ALICE, { text: '三' })
     expect(texts(s.read(PROXY))).toEqual(['三'])
-    // 之后主连接再往前读，副连接跟着算读过（代理不用再处理本人看过的）
+    // 初始化后主连接再往前读，不再替副连接跳过它自己的积压
     s.send(ALICE, { text: '四' })
     s.read('a_bob')
-    expect(texts(s.read(PROXY))).toEqual([])
+    expect(s.cursor('a_bob')).toBe(4)
+    expect(s.cursor(PROXY)).toBe(3)
+    expect(texts(s.read(PROXY))).toEqual(['四'])
     expect(s.cursor(PROXY)).toBe(4)
   })
 

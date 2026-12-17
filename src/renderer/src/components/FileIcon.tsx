@@ -1,6 +1,6 @@
 /// <reference types="vite/client" />
 // 文件 / 文件夹图标（ui-code）：按 material-icon-theme 的映射规则选图标，和 VS Code 装了 Material Icon Theme 的效果一样
-import { memo } from 'react'
+import { memo, useSyncExternalStore } from 'react'
 import { cx } from './ui'
 
 interface Manifest {
@@ -19,16 +19,37 @@ interface Manifest {
   languageIds: Record<string, string>
 }
 
-// 用 glob 导入：JSON 有 450 KB，直接 import 会让 tsc 推导一个巨大的字面量类型
-const manifest = Object.values(
-  import.meta.glob('../../../../node_modules/material-icon-theme/dist/material-icons.json', { eager: true, import: 'default' })
-)[0] as Manifest
-// 图标都在 4 KB 以下，构建时内联成 data URL（CSP 的 img-src 允许 data:）
-const svgUrls = import.meta.glob('../../../../node_modules/material-icon-theme/icons/*.svg', {
-  eager: true,
-  query: '?url',
-  import: 'default'
-}) as Record<string, string>
+// 映射表和 SVG 有 1 MB 多，不进首屏的包：第一个图标要显示时才 import()（T-31 拆包）。
+// 加载完之前图标位置先空着（同样大小的空白），加载完所有图标一起刷出来，布局不动
+let manifest: Manifest | undefined
+let svgUrls: Record<string, string> = {}
+let loading = false
+const iconSubs = new Set<() => void>()
+
+function loadIcons(): void {
+  if (manifest || loading) return
+  loading = true
+  import('./fileIconData').then(
+    (m) => {
+      svgUrls = m.svgUrls
+      manifest = m.manifest as Manifest
+      for (const l of iconSubs) l()
+    },
+    // 没下载下来（手机网断了一下之类）：先空着，下次有图标挂上来时再试
+    () => {
+      loading = false
+    }
+  )
+}
+
+function subscribeIcons(cb: () => void): () => void {
+  iconSubs.add(cb)
+  loadIcons()
+  return () => {
+    iconSubs.delete(cb)
+  }
+}
+const iconsReady = (): boolean => manifest !== undefined
 
 const baseName = (p: string): string => p.slice(p.lastIndexOf('/') + 1)
 
@@ -148,8 +169,7 @@ const LANG_BY_NAME: Record<string, string> = {
   '.editorconfig': 'editorconfig'
 }
 
-function fileIconId(name: string): string {
-  const m = manifest
+function fileIconId(m: Manifest, name: string): string {
   const lower = name.toLowerCase()
   const byName = m.fileNames[name] ?? m.fileNames[lower]
   if (byName) return byName
@@ -165,8 +185,7 @@ function fileIconId(name: string): string {
   return (lang && m.languageIds[lang]) || m.file
 }
 
-function folderIconId(name: string, open: boolean, root: boolean): string {
-  const m = manifest
+function folderIconId(m: Manifest, name: string, open: boolean, root: boolean): string {
   const lower = name.toLowerCase()
   if (root) return (open ? m.rootFolderNamesExpanded : m.rootFolderNames)?.[lower] ?? (open ? m.rootFolderExpanded : m.rootFolder)
   return (open ? m.folderNamesExpanded : m.folderNames)[lower] ?? (open ? m.folderExpanded : m.folder)
@@ -182,12 +201,12 @@ export interface IconOptions {
 
 const cache = new Map<string, string | undefined>()
 
-/** 图标的 URL（data: 或打包后的资源路径）；主题里找不到时为 undefined */
+/** 图标的 URL（data: 或打包后的资源路径）；主题里找不到、或者图标数据还没加载完时为 undefined */
 export function fileIconUrl(name: string, opts: IconOptions = {}): string | undefined {
   if (!manifest) return undefined
   const k = `${opts.isDir ? 1 : 0}${opts.open ? 1 : 0}${opts.root ? 1 : 0}:${name}`
   if (cache.has(k)) return cache.get(k)
-  const id = opts.isDir ? folderIconId(name, !!opts.open, !!opts.root) : fileIconId(name)
+  const id = opts.isDir ? folderIconId(manifest, name, !!opts.open, !!opts.root) : fileIconId(manifest, name)
   const url = urlOfIcon(id) ?? urlOfIcon(opts.isDir ? manifest.folder : manifest.file)
   cache.set(k, url)
   return url
@@ -209,6 +228,8 @@ export const FileIcon = memo(function FileIcon({
   size?: number
   className?: string
 }) {
+  // 图标数据加载完时重画一次
+  useSyncExternalStore(subscribeIcons, iconsReady, iconsReady)
   const url = fileIconUrl(name, { isDir, open, root })
   const style = { width: size, height: size }
   return url ? (

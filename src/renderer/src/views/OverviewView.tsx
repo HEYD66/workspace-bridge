@@ -1,4 +1,4 @@
-import { Activity, AlertTriangle, Bot, Globe, TerminalSquare } from 'lucide-react'
+import { Activity, AlertTriangle, ArrowUpRight, Bot, Globe, TerminalSquare } from 'lucide-react'
 import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react'
 import type { Overview, OverviewAgent } from '../../../core/overview'
 import { Avatar, Badge, Card, cx } from '../components/ui'
@@ -80,21 +80,22 @@ function StatCard({
   const body = (
     <>
       <div className="flex items-center gap-1.5 text-xs text-muted">
-        {icon}
+        <span className={cx('rounded-md bg-hover p-1', toneCls)}>{icon}</span>
         {label}
+        {onClick && <ArrowUpRight size={13} className="ml-auto shrink-0 text-muted group-hover:text-accent" />}
       </div>
-      <div className={cx('mt-1 text-2xl font-semibold tabular-nums', toneCls)}>{value}</div>
-      {hint && <div className="mt-0.5 truncate text-[11px] text-faint">{hint}</div>}
+      <div className={cx('mt-2 truncate text-xl font-semibold tabular-nums', toneCls)}>{value}</div>
+      {hint && <div title={typeof hint === 'string' ? hint : undefined} className="mt-0.5 truncate text-[11px] text-muted">{hint}</div>}
     </>
   )
   if (onClick) {
     return (
-      <button type="button" title={title} onClick={onClick} className="cursor-pointer rounded-lg border border-line bg-panel p-3 text-left hover:bg-hover">
+      <button type="button" title={title} onClick={onClick} className="group min-w-0 cursor-pointer rounded-xl border border-line bg-panel p-3 text-left shadow-sm transition-colors hover:border-accent/40 hover:bg-hover focus-visible:outline-accent">
         {body}
       </button>
     )
   }
-  return <div className="rounded-lg border border-line bg-panel p-3">{body}</div>
+  return <div className="min-w-0 rounded-xl border border-line bg-panel p-3 shadow-sm">{body}</div>
 }
 
 /** 24 小时调用量柱状图：纯 SVG，错误叠在柱子底部用红色 */
@@ -129,21 +130,21 @@ function HourlyChart({ hourly }: { hourly: Overview['totals']['hourly'] }) {
   )
 }
 
-function AgentRow({ a, now }: { a: OverviewAgent; now: number }) {
-  const status = a.currentTool ? `正在 ${toolLabel(a.currentTool)}` : a.online ? '在线' : '离线'
+function AgentRow({ a, now, paused }: { a: OverviewAgent; now: number; paused: boolean }) {
+  const status = !a.online ? '离线' : paused ? '已暂停' : a.currentTool === 'chat_wait' ? '等待消息' : a.currentTool ? `正在 ${toolLabel(a.currentTool)}` : '在线'
   return (
     <tr className="cursor-pointer border-t border-line-soft hover:bg-hover" onClick={() => navigate({ section: 'team', id: a.id })} title="在团队页打开">
       <td className="py-1.5 pr-2 pl-3">
         <div className="flex items-center gap-2">
           <Avatar name={a.name} color={a.color} size={22} active={a.online} />
           <div className="min-w-0">
-            <div className="truncate text-fg">{a.name}</div>
+            <button type="button" title={a.name} className="block max-w-44 cursor-pointer truncate text-left text-fg hover:text-accent">{a.name}</button>
             {(a.clientName || a.roleName) && <div className="truncate text-[11px] text-faint">{[a.roleName, a.clientName].filter(Boolean).join(' · ')}</div>}
           </div>
         </div>
       </td>
       <td className="px-2">
-        <span className={cx('text-xs', a.currentTool ? 'text-accent' : a.online ? 'text-ok' : 'text-faint')}>{status}</span>
+        <span className={cx('inline-block max-w-44 truncate rounded-full px-2 py-0.5 align-middle text-[11px]', !a.online ? 'bg-hover text-muted' : paused ? 'bg-warn/10 text-warn' : a.currentTool && a.currentTool !== 'chat_wait' ? 'bg-accent/10 text-accent' : 'bg-ok/10 text-ok')} title={status}>{status}</span>
         {a.sessions > 1 && <span className="ml-1 text-[11px] text-faint">{a.sessions} 个连接</span>}
       </td>
       <td className={cx('px-2 text-xs', a.machineAccess ? 'text-warn' : 'text-faint')}>{a.machineAccess ? '开' : '关'}</td>
@@ -169,6 +170,7 @@ function tunnelText(o: Overview): { value: string; tone: 'ok' | 'warn' | 'bad' |
 
 export function OverviewView() {
   const { data: o, error } = useOverview()
+  const [showAll, setShowAll] = useState(false)
   if (!o) {
     return <div className="p-6 text-sm text-muted">{error ? `概览加载失败：${error}` : '正在加载概览…'}</div>
   }
@@ -176,20 +178,21 @@ export function OverviewView() {
   const rate = o.totals.errorRate
   const tunnel = tunnelText(o)
   const agents = [...o.agents].sort((a, b) => Number(b.online) - Number(a.online) || b.calls24h - a.calls24h || (b.lastCallAt ?? 0) - (a.lastCallAt ?? 0))
+  const preview = 6
   const workspaces = o.workspaces.filter((w) => w.kind !== 'machine' || STATUS_ORDER.some((s) => w.tasks[s] > 0))
 
   return (
-    <div className="mx-auto max-w-6xl space-y-4 p-5">
-      <div className="flex items-baseline justify-between">
+    <div data-overview className="mx-auto max-w-6xl space-y-4 p-4">
+      <div className="flex flex-wrap items-center justify-between gap-2">
         <h1 className="text-lg font-semibold text-fg">概览</h1>
-        <div className="text-xs text-faint">
-          {!o.running ? <span className="text-bad">MCP 服务没有运行</span> : o.paused ? <span className="text-warn">已暂停所有 AI 操作</span> : <span>{o.mcpUrl}</span>}
+        <div className="min-w-0 truncate text-xs text-muted">
+          {!o.running ? <span className="text-bad">MCP 服务没有运行</span> : o.paused ? <span className="text-warn">已暂停所有 AI 操作</span> : <span title={o.mcpUrl}>{o.mcpUrl}</span>}
           {error && <span className="ml-2 text-bad">刷新失败：{error}</span>}
         </div>
       </div>
 
-      <div className="grid grid-cols-2 gap-3 md:grid-cols-3 xl:grid-cols-5">
-        <StatCard icon={<Bot size={14} />} label="在线 AI" value={o.totals.onlineAgents} hint={`共 ${o.agents.length} 个身份`} tone={o.totals.onlineAgents ? 'ok' : undefined} />
+      <div className="grid grid-cols-[repeat(auto-fit,minmax(min(100%,8.5rem),1fr))] gap-2">
+        <StatCard icon={<Bot size={14} />} label="在线 AI" value={o.totals.onlineAgents} hint={o.paused ? '全局已暂停' : `共 ${o.agents.length} 个身份`} tone={o.paused ? 'warn' : o.totals.onlineAgents ? 'ok' : undefined} onClick={() => navigate({ section: 'team' })} title="查看团队与职位" />
         <StatCard icon={<Activity size={14} />} label="24 小时调用" value={o.totals.calls24h} hint={`错误 ${o.totals.errors24h} 次`} />
         <StatCard
           icon={<AlertTriangle size={14} />}
@@ -222,7 +225,15 @@ export function OverviewView() {
       </Card>
 
       <Card className="overflow-x-auto">
-        <table className="w-full text-sm">
+        {agents.length > preview && (
+          <div className="sticky left-0 flex items-center justify-between border-b border-line-soft px-3 py-2 text-xs text-muted">
+            <span>{showAll ? '全部 AI' : '近期活动 · 在线优先'}</span>
+            <button type="button" aria-expanded={showAll} className="cursor-pointer text-accent hover:underline" onClick={() => setShowAll(!showAll)}>
+              {showAll ? '收起' : `查看全部 ${agents.length} 个 AI`}
+            </button>
+          </div>
+        )}
+        <table className="w-full min-w-[42rem] text-sm">
           <thead>
             <tr className="text-left text-xs text-faint">
               <th className="py-2 pr-2 pl-3 font-normal">AI</th>
@@ -236,7 +247,7 @@ export function OverviewView() {
           </thead>
           <tbody>
             {agents.length ? (
-              agents.map((a) => <AgentRow key={a.id} a={a} now={now} />)
+              (showAll ? agents : agents.slice(0, preview)).map((a) => <AgentRow key={a.id} a={a} now={now} paused={o.paused} />)
             ) : (
               <tr>
                 <td colSpan={7} className="px-3 py-6 text-center text-xs text-faint">

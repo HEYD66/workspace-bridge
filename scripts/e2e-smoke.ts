@@ -249,7 +249,7 @@ try {
     await gpt.callTool({ name: 'task_update', arguments: { task: uiTask.ref, status: 'in_progress' } })
     await gpt.callTool({ name: 'task_update', arguments: { task: uiTask.ref, status: 'review', result: 'docs 下只保留设计说明.md' } })
     await sleep(500)
-    await ui.shot('8-task-review.png')
+    await ui.shot('8-tafixture_key_review.png')
     ui2.reviewClicked = await clickMain('通过')
     await sleep(400)
     const after = all(await gpt.callTool({ name: 'task_get', arguments: { task: uiTask.ref } }))

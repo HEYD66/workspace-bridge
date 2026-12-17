@@ -1,7 +1,10 @@
+import type { LocalOpenResult } from './localFileLink'
 // 预加载脚本暴露给界面的接口（window.bridge）。只放类型，不能引入 Node 模块
 import type {
   ActivityEvent,
   Agent,
+  AgentCreateExtra,
+  AgentPatch,
   AuthMode,
   BridgeState,
   MemoryItem,
@@ -21,9 +24,18 @@ import type {
   WorkspaceInfo,
   WorkspaceView,
   // ===== 内置 AI（mcp-layer） =====
+  AcpPreset,
+  AcpSettings,
   AgentModel,
   ChatMessage,
   ChatSession,
+  LlmSessionSummary,
+  LlmCompactResult,
+  CompactionModelRef,
+  CompactionSettings,
+  GroupCompactionOptions,
+  GroupSummaryInput,
+  GroupSummaryState,
   ChatToolCall,
   ModelProviderView,
   ProviderInput,
@@ -194,6 +206,16 @@ export interface RemoteViewStatus {
   lastVisitAt?: number
 }
 
+export interface NewGroupChatThreadOptions {
+  title?: string
+  /** 参与这个群聊的 AI（成员 id，至少一个）；不传是不挑人（能进这个工作区的 AI 都参与） */
+  participants?: string[]
+  /** 以用户身份发成新群第 1 条消息（留空不发） */
+  firstMessage?: string
+  /** 另起一个群时，新群建成后一并归档的原群频道 id（必须是同项目下另开的群聊） */
+  archiveChannel?: string
+}
+
 export interface BridgeApi {
   getState(): Promise<BridgeState>
   getEvents(): Promise<ActivityEvent[]>
@@ -250,14 +272,31 @@ export interface BridgeApi {
   deletePath(workspaceId: string, path: string): Promise<void>
   /** 资源管理器里选中 */
   revealPath(workspaceId: string, path: string): Promise<void>
+  /** 批量检查一组相对路径在指定项目根目录下是否存在（返回存在的相对路径列表） */
+  checkWorkspaceFiles(workspaceId: string, relPaths: string[]): Promise<string[]>
+  /** 打开或定位消息里的本机路径（仅本机窗口可用；远端查看拦截） */
+  openLocalPath(rawPath: string, workspaceId?: string): Promise<LocalOpenResult>
 
-  /** 新接入的 AI 是完全权限，能用你添加的全部工作区；machineAccess=true 才能用「整台电脑」（默认不能） */
-  createAgent(name: string, roleId?: string, machineAccess?: boolean): Promise<Agent>
-  /** 开关 machineAccess（整台电脑）会断开这个 AI 的会话让它重连；换职位不断开 */
-  updateAgent(id: string, patch: Partial<Pick<Agent, 'name' | 'color' | 'roleId' | 'machineAccess'>>): Promise<Agent>
+  /**
+   * 新接入的 AI 是完全权限，能用你添加的全部工作区；machineAccess=true 才能用「整台电脑」（默认不能）。
+   * extra：默认项目（'none' = 大厅，不选项目；或工作区 id）、接入后进群值守（固定大厅报到）。不给 = 不写默认项目（跟界面当前项目，内置 AI 用这个）。
+   * extra.joinWorkspace：把这个新身份加进这个受限项目的成员名单（只能和 defaultWorkspace 是同一个）。只有团队页新建表单的
+   * 「创建并加入〈项目〉」会给；不给就不动任何成员名单，默认项目选了受限项目会被拒
+   */
+  createAgent(name: string, roleId?: string, machineAccess?: boolean, extra?: AgentCreateExtra): Promise<Agent>
+  /**
+   * 换职位、开关整台电脑、改默认项目、开关值守都不断开会话；开关 lite（精简模式）会断开这个 AI 的会话，重连后拿到新的工具清单。
+   * defaultWorkspace、dutyChannel 传空字符串表示去掉
+   */
+  updateAgent(id: string, patch: AgentPatch): Promise<Agent>
   rotateToken(id: string): Promise<Agent>
   /** 这个 AI 当前的连接（每个客户端会话一条），新的在前 */
-  listAgentSessions(id: string): Promise<{ id: string; clientName?: string; createdAt: number; lastSeen: number }[]>
+  /** active：主连接最近 3 分钟调过工具（「在用」）；reader：副连接的读者名 */
+  listAgentSessions(id: string): Promise<{ id: string; clientName?: string; createdAt: number; lastSeen: number; reader?: string; lastToolAt?: number; active?: boolean }[]>
+  /** 这个身份现在连上时会收到的开场说明全文和工具清单（预览：不领首次报到提示、不改任何状态） */
+  instructionsPreview(id: string): Promise<{ instructions: string; tools: { name: string; description: string }[] }>
+  /** 兼容旧版桌面设置：只返回大厅。当前界面没有值守群选择器；这不是成员的频道列表 */
+  listDutyChannels(id?: string): Promise<{ id: string; name: string }[]>
   /** 断开连接（不传 sessionId 断开全部）；token 不变，客户端可以重连。返回断开了几条 */
   disconnectAgent(id: string, sessionId?: string): Promise<number>
   removeAgent(id: string): Promise<void>
@@ -345,6 +384,8 @@ export interface BridgeApi {
   fetchProviderModels(id: string): Promise<string[]>
   /** 发一条很短的消息试连，不抛错 */
   testProvider(id: string, model: string): Promise<{ ok: boolean; message: string; latencyMs: number }>
+  /** 本机装了哪几个编程代理的 ACP 接头：找到的给路径，没找到是 null */
+  detectAcpAgents(): Promise<Record<AcpPreset, string | null>>
   /** agentId → 模型；已吊销的 AI 不在里面 */
   listAgentModels(): Promise<Record<string, AgentModel>>
   getAgentModel(agentId: string): Promise<AgentModel | null>
@@ -356,6 +397,13 @@ export interface BridgeApi {
   stopChat(agentId: string): Promise<void>
   /** 正在跑时先停下再清空 */
   clearChat(agentId: string): Promise<void>
+  llmGetSummary(agentId: string): Promise<LlmSessionSummary | null>
+  llmGetCompactionModel(): Promise<CompactionModelRef | null>
+  llmSetCompactionModel(model: CompactionModelRef | null): Promise<CompactionModelRef | null>
+  llmGetCompactionSettings(): Promise<CompactionSettings>
+  llmSetCompactionSettings(patch: Partial<CompactionSettings>): Promise<CompactionSettings>
+  llmGetArchived(agentId: string, limit?: number): Promise<ChatMessage[]>
+  llmCompactChat(agentId: string): Promise<LlmCompactResult>
   onChat(cb: (s: ChatSession) => void): () => void
 
   // ===== 搜索（ui-skills） =====
@@ -390,6 +438,8 @@ export interface BridgeApi {
   // ===== 群聊（IPC chat:list / chat:send / chat:markRead / chat:channels） =====
   /** 以用户身份看一个频道（不传 channel 是大厅）：包括 AI 之间的私聊。频道不存在时抛错 */
   listGroupChat(opts?: GroupChatListOptions): Promise<GroupMessage[]>
+  getGroupSummary(channel: string, preview?: boolean | 'edit', opts?: GroupCompactionOptions): Promise<GroupSummaryState>
+  publishGroupSummary(input: GroupSummaryInput): Promise<GroupSummaryState>
   /** 以用户身份发（from.id='user'，名字「你」）；文本为空、超过 8000 字、私聊对象不存在、私聊不在大厅、频道不存在时抛错 */
   sendGroupChat(input: GroupChatSendInput): Promise<GroupMessage>
   uploadChatImage(dataUrl: string, name: string): Promise<ChatAttachment>
@@ -399,26 +449,26 @@ export interface BridgeApi {
   /** 频道列表（大厅在前，然后按工作区列表顺序），和 state.chat.channels 一样 */
   listGroupChannels(): Promise<GroupChannelInfo[]>
   /**
-   * 设频道的干活方式（IPC chat:setLead）：leadId 给 AI 的 id 是「分工明确」（它当主脑，再调一次可以换人），给 null 是「灵感激荡」。
+   * 设频道的干活方式（IPC chat:setLead）：leadId 给 AI 的 id 是「代理模式」（它当主脑，再调一次可以换人），给 null 是「灵感激荡」。
    * 结果从 BridgeState.chat.channels[].leadId 看。频道或 AI 不存在、那个 AI 进不了这个频道时抛错。
    * subIds（给了 leadId 才有用）顺便定下子代理：数组是选中的 AI，null 是「不挑，主脑以外都算」，不传是不动
    */
   setGroupChatLead(channel: string, leadId: string | null, subIds?: string[] | null): Promise<void>
   /**
-   * 「分工明确」的频道选子代理（IPC chat:setSubs）：数组是选中的 AI（空数组：主脑一个人干），null 是「不挑，主脑以外都算」。
+   * 「代理模式」的频道选子代理（IPC chat:setSubs）：数组是选中的 AI（空数组：主脑一个人干），null 是「不挑，主脑以外都算」。
    * 结果从 BridgeState.chat.channels[].subIds 看。频道还是「灵感激荡」、名单里有不存在或进不了这个频道的 AI 时抛错
    */
   setGroupChatSubs(channel: string, subIds: string[] | null): Promise<void>
   /**
    * 「灵感激荡」的频道挑参与讨论的 AI（IPC chat:setParticipants）：数组是选中的 AI（至少一个），null 是「不挑，都参与」。
-   * 结果从 BridgeState.chat.channels[].partIds 看。频道是「分工明确」、名单是空的、里面有不存在或进不了这个频道的 AI 时抛错
+   * 结果从 BridgeState.chat.channels[].partIds 看。频道是「代理模式」、名单是空的、里面有不存在或进不了这个频道的 AI 时抛错
    */
   setGroupChatParticipants(channel: string, ids: string[] | null): Promise<void>
   /**
-   * 在一个工作区里新开会话（IPC chat:newThread）：title 不给时用「新会话 月-日 时:分」。
+   * 在一个工作区里新开群聊（IPC chat:newThread）：opts 可传旧版标题字符串，或 { title?, participants?, firstMessage?, archiveChannel? }。
    * 返回新频道（id 'ws:<工作区 id>.c_<会话 id>'），也会出现在 BridgeState.chat.channels 里（带 thread）
    */
-  newGroupChatThread(workspaceId: string, title?: string): Promise<GroupChannelInfo>
+  newGroupChatThread(workspaceId: string, opts?: string | NewGroupChatThreadOptions): Promise<GroupChannelInfo>
   /**
    * 改会话的标题（IPC chat:renameThread）。项目的主群聊也能起名字（GroupChannelInfo.title，只在界面上用，
    * AI 看到的名字不变；title 给空的恢复叫「群聊」）。大厅、任务的线不能改
@@ -555,9 +605,18 @@ export type {
   WorkspaceInfo,
   WorkspaceView,
   // ===== 内置 AI（mcp-layer） =====
+  AcpPreset,
+  AcpSettings,
   AgentModel,
   ChatMessage,
   ChatSession,
+  LlmSessionSummary,
+  LlmCompactResult,
+  CompactionModelRef,
+  CompactionSettings,
+  GroupCompactionOptions,
+  GroupSummaryInput,
+  GroupSummaryState,
   ChatToolCall,
   ModelProviderView,
   ProviderInput,
@@ -582,7 +641,8 @@ export type {
   CheckpointSessionView,
   CheckpointStepView,
   CheckpointSummaryFile,
-  CheckpointSummaryResult
+  CheckpointSummaryResult,
+  LocalOpenResult
 }
 
 /** 内置浏览器（右栏的网页标签）的指纹和 CDP 现状 */

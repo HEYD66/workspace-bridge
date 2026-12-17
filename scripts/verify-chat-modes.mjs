@@ -89,7 +89,7 @@ async function main() {
   for (let i = 0; i < 60; i++) { await sleep(500); page = await body().catch(() => ''); if (typeof page === 'string' && page.includes('灵感激荡')) break }
 
   // ===== 1. default: brainstorm =====
-  check('1 group chat header has the switch 灵感激荡 / 分工明确', typeof page === 'string' && page.includes('灵感激荡') && page.includes('分工明确'), String(page).slice(0, 400))
+  check('1 group chat header has the switch 灵感激荡 / 代理模式', typeof page === 'string' && page.includes('灵感激荡') && page.includes('代理模式'), String(page).slice(0, 400))
   const m0 = await modeOf(B)
   check('1 default mode over MCP is brainstorm, no lead in state', m0?.mode === 'brainstorm' && (await lead()) === null, m0)
   const open0 = await B.call('chat_send', { channel: CH, text: '大家好，我是 Bob' })
@@ -98,11 +98,13 @@ async function main() {
   await A.call('chat_read', { channel: CH })
 
   // ===== 2. switch to lead mode in the UI =====
-  await clickSeg('分工明确')
+  await clickSeg('代理模式')
   await sleep(400)
-  const sel0 = await desk.ev(`(() => { const s = document.querySelector('select[aria-label="主脑"]'); return s ? { value: s.value, options: [...s.options].map((o) => o.innerText) } : null })()`)
-  check('2 clicking 分工明确 shows the lead picker with the three AIs; nothing is switched yet', sel0 && sel0.value === '' && ['Alice', 'Bob', 'Carol'].every((n) => sel0.options.some((o) => o.startsWith(n))) && (await lead()) === null && (await modeOf(B)).mode === 'brainstorm', sel0)
-  await desk.ev(`(() => { const s = document.querySelector('select[aria-label="主脑"]'); Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value').set.call(s, 'a-1'); s.dispatchEvent(new Event('change', { bubbles: true })); return 1 })()`)
+  await desk.ev(`document.querySelector('[data-lead-picker]')?.click()`)
+  await sleep(200)
+  const sel0 = await desk.ev(`({ value: document.querySelector('[data-lead-option][aria-checked="true"]')?.dataset.leadOption ?? '', options: [...document.querySelectorAll('[data-lead-option]')].map((o) => o.title) })`)
+  check('2 clicking 代理模式 shows the lead picker with the three AIs; nothing is switched yet', sel0 && sel0.value === '' && ['Alice', 'Bob', 'Carol'].every((n) => sel0.options.some((o) => o.startsWith(n))) && (await lead()) === null && (await modeOf(B)).mode === 'brainstorm', sel0)
+  await desk.ev(`document.querySelector('[data-lead-option="a-1"]')?.click()`)
   await sleep(400)
   check('2 picking Alice in the dropdown does not switch yet (waits for 开始)', (await lead()) === null, await lead())
   await clickSeg('开始')

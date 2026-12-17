@@ -81,9 +81,9 @@ function currentAgent(state: BridgeState, s: Store): Agent | undefined {
   return state.agents.find((a) => a.id === s.agentId) ?? state.agents[0]
 }
 
-/** 换了 AI、换了 token、开关了整台电脑（会断开重连）：重新拉一次工具列表 */
+/** 换了 AI、换了 token、开关了整台电脑或精简模式（工具清单会变）：重新拉一次工具列表 */
 function agentKey(a: Agent | undefined): string {
-  return a ? [a.id, a.token, a.machineAccess ? 1 : 0].join('|') : ''
+  return a ? [a.id, a.token, a.machineAccess ? 1 : 0, a.lite === 'chat' ? 2 : a.lite ? 1 : 0].join('|') : ''
 }
 
 /** 拿到当前 AI，并在它（或影响工具的设置）变化时重新拉工具列表 */
@@ -147,7 +147,7 @@ function ToolMark({ t }: { t: PlaygroundTool }) {
 }
 
 const selectCls = 'h-7 w-full rounded border border-line bg-canvas px-1.5 text-xs text-fg outline-none focus:border-accent'
-export function PlaygroundSide({ state, selected }: { state: BridgeState; selected?: string }) {
+export function PlaygroundSide({ state, selected, onPick }: { state: BridgeState; selected?: string; /** 点了一个工具（手机版用它翻到右边那一屏） */ onPick?: () => void }) {
   const { agent, tools, loading, error } = usePlayground(state)
   const [q, setQ] = useState('')
   const shown = useMemo(() => {
@@ -157,7 +157,10 @@ export function PlaygroundSide({ state, selected }: { state: BridgeState; select
 
   return (
     <div className="flex h-full flex-col">
-      <PanelHeader title="工具试用">
+      <PanelHeader
+        title="工具试用"
+        info="以选中 AI 的身份真实调用工具，和外部 AI 走同一条路，调用会记进审计日志和实时活动。用来排查「AI 说调不了某个工具」，或者看参数该怎么写。这里的调用是真的会执行：写文件、跑命令都会生效。"
+      >
         {agent && (
           <IconButton title="重新拉工具列表" onClick={() => void loadTools(agent.id)}>
             <RefreshCw size={13} className={cx(loading && 'animate-spin')} />
@@ -191,7 +194,10 @@ export function PlaygroundSide({ state, selected }: { state: BridgeState; select
         {shown.map((t) => (
           <div
             key={t.name}
-            onClick={() => navigate({ section: 'playground', id: t.name })}
+            onClick={() => {
+              navigate({ section: 'playground', id: t.name })
+              onPick?.()
+            }}
             title={t.description}
             className={cx('mx-1.5 flex cursor-pointer items-center gap-2 rounded px-2 py-1 hover:bg-hover', selected === t.name && 'bg-accent/15')}
           >
@@ -224,7 +230,7 @@ export function PlaygroundMain({ state, toolName }: { state: BridgeState; toolNa
       <EmptyState
         icon={<FlaskConical size={28} />}
         title={toolName && tools ? `「${agent.name}」现在不能用 ${toolName}` : '选一个工具'}
-        hint="以选中 AI 的身份真实调用，和外部 AI 走同一条路，调用会记进审计日志和实时活动。这里的调用是真的会执行（写文件、跑命令都会生效）。用来排查「AI 说调不了某个工具」，或者看参数该怎么写。"
+        hint="这里的调用是真的会执行：写文件、跑命令都会生效。"
       />
     )
   }

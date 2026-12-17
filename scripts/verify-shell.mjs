@@ -231,6 +231,29 @@ async function main() {
   const railNow = { tip: await tipNow(), title: await desk.ev(`document.elementFromPoint(${railBtn.x}, ${railBtn.y})?.closest('[title]')?.getAttribute('title') ?? null`) }
   await mouse(500, 400)
   check('5 the same in the right panel (新标签页), kept inside the window; outside those two places nothing changes (something with a title in the sidebar keeps it under the mouse)', !!tip2 && tip2.text === '新标签页' && tip2.right <= (await desk.ev('window.innerWidth')) && railNow.tip === null && !!railBtn.title && railNow.title === railBtn.title, [n0, tip2, railBtn, railNow])
+
+  // ===== 6. the status in the top bar takes you to the page it is about (T-42) =====
+  const sideShown = () => desk.ev(`(() => { const a = document.querySelector('aside'); return !!a && a.offsetParent !== null && a.getBoundingClientRect().width > 50 })()`)
+  if ((await section()) === 'team') { await clickRail('任务'); await waitFor(async () => (await section()) === 'tasks') }
+  if (await sideShown()) { await desk.ev(`(${sideBtn}).click()`); await sleep(300) }
+  const folded = await sideShown()
+  const online = await desk.ev(`(() => { const b = document.querySelector('[data-pill="online"]'); return b ? { tag: b.tagName, title: b.getAttribute('title'), text: b.innerText.trim() } : null })()`)
+  await desk.ev(`document.querySelector('[data-pill="online"]')?.click()`)
+  await waitFor(async () => (await section()) === 'team')
+  await sleep(300)
+  check('6 the online count is a button that says where it goes; a click opens 团队与职位 and unfolds the member list', online?.tag === 'BUTTON' && String(online.title).includes('团队与职位') && online.text.includes('个 AI 在线') && folded === false && (await section()) === 'team' && (await sideShown()) === true, [online, folded, await section(), await sideShown()])
+  await clickRail('任务'); await waitFor(async () => (await section()) === 'tasks')
+  await desk.ev(`document.querySelector('[data-online-picker]')?.click()`)
+  await waitFor(() => desk.ev(`!!document.querySelector('[data-pill-agent]')`))
+  const av = await desk.ev(`(() => { const all = [...document.querySelectorAll('[data-pill-agent]')]; const b = all[all.length - 1]; if (!b) return null; return { n: all.length, tag: b.tagName, id: b.getAttribute('data-pill-agent'), label: b.getAttribute('aria-label'), title: b.querySelector('[title]')?.getAttribute('title') ?? null } })()`)
+
+  await desk.ev(`(() => { const all = [...document.querySelectorAll('[data-pill-agent]')]; all[all.length - 1]?.click() })()`)
+  await waitFor(async () => (await section()) === 'team')
+  await sleep(400)
+  const who = String(av?.label ?? '').replace(/ 的详情$/, '')
+  // the detail page keeps the name in an input (it can be renamed there), so look at the inputs too
+  const detail = await desk.ev(`(() => { const m = document.querySelector('main'); return { text: m?.innerText ?? '', inputs: [...(m?.querySelectorAll('input') ?? [])].map((i) => i.value) } })()`)
+  check('6 each online AI\'s avatar is a button too: a click opens that AI\'s own detail page (the last of the two here)', av?.n === 2 && av.tag === 'BUTTON' && who.length > 0 && String(av.title).includes('点一下看它的详情') && (await section()) === 'team' && (detail.inputs.includes(who) || detail.text.includes(who)), [av, detail.inputs, String(detail.text).slice(0, 160)])
   for (const x of [A, B]) await x.close().catch(() => undefined)
 }
 main()

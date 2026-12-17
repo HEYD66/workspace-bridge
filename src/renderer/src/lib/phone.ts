@@ -35,11 +35,14 @@ export type PhoneTab = 'chats' | 'tasks' | 'activity' | 'more'
 export type PhoneView = 'main' | 'activity' | 'more' | 'panel'
 
 /** 手机版排过的页面：左边的列表和右边的内容各占一屏，点进去、返回 */
-export const PHONE_SECTIONS: readonly Section[] = ['overview', 'tasks', 'chat', 'changes', 'commands', 'schedules']
+export const PHONE_SECTIONS: readonly Section[] = ['overview', 'tasks', 'chat', 'changes', 'commands', 'schedules', 'team', 'memory', 'skills', 'playground', 'settings', 'audit', 'canvas', 'files', 'search']
+/** 手机版里整页就是内容的页面：左边本来就没有列表，不走「列表 → 点进去」 */
+export const PHONE_SINGLE: readonly Section[] = ['settings', 'audit', 'canvas']
 /** 「更多」里列的页面，按这个顺序；不在 PHONE_SECTIONS 里的点进去是电脑版样子 */
 export const PHONE_MORE: readonly Section[] = ['canvas', 'chat', 'changes', 'commands', 'schedules', 'files', 'search', 'settings', 'team', 'memory', 'skills', 'playground', 'audit']
 
 export const isPhoneSection = (s: Section): boolean => PHONE_SECTIONS.includes(s)
+export const isPhoneSingle = (s: Section): boolean => PHONE_SINGLE.includes(s)
 
 /** 这一刻画手机版的外壳，还是电脑版的（手机上点进没排过的页面时是后者） */
 export function phoneShell(phone: boolean, section: Section, view: PhoneView): boolean {

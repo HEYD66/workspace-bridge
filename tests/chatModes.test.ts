@@ -1,4 +1,4 @@
-// 两种干活方式：灵感激荡（默认，频道里的人都看得到）和分工明确（一个主脑，别的成员只和主脑联系，活由主脑派）
+// 两种干活方式：灵感激荡（默认，频道里的人都看得到）和代理模式（一个主脑，别的成员只和主脑联系，活由主脑派）
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
@@ -63,7 +63,7 @@ describe('ChatStore：灵感激荡（默认）', () => {
   })
 })
 
-describe('ChatStore：分工明确', () => {
+describe('ChatStore：代理模式', () => {
   it('设主脑、换主脑、改回去；找不到的成员报 NOT_FOUND；重复设不算变化', () => {
     const s = store()
     expect(s.setLead(WS, 'a_alice')).toBe(true)
@@ -148,7 +148,7 @@ describe('ChatStore：分工明确', () => {
     expect(carolGot).toEqual([])
   })
 
-  it('引用：看不到的消息不能引用；回执在分工明确下也只到主脑', () => {
+  it('引用：看不到的消息不能引用；回执在代理模式下也只到主脑', () => {
     const s = store()
     s.setLead(WS, 'a_alice')
     const fromBob = s.send(BOB, { text: '我的结果' }, WS)
@@ -160,7 +160,7 @@ describe('ChatStore：分工明确', () => {
     expect(sees(s, 'a_bob')).toEqual([fromBob.text])
   })
 
-  it('大厅是分工明确时：成员只能私聊主脑或用户', () => {
+  it('大厅是代理模式时：成员只能私聊主脑或用户', () => {
     const s = store()
     s.setLead('general', 'a_alice')
     expect(codeOf(() => s.send(BOB, { text: '悄悄说', to: 'Carol' }))).toBe('FORBIDDEN')
@@ -306,7 +306,7 @@ describe('经过 Bridge 和 MCP：切换方式、通知、可见范围、派活'
     expect(bridge.getState().chat.channels.every((c) => c.leadId === undefined)).toBe(true)
   })
 
-  it('切到分工明确：状态带 leadId；主脑和成员各收到一条说法不同的通知；chat_channels、whoami、team_list 都看得出来', async () => {
+  it('切到代理模式：状态带 leadId；主脑和成员各收到一条说法不同的通知；chat_channels、whoami、team_list 都看得出来', async () => {
     bridge.setChatLead(ws, a.agent.id)
     expect(bridge.getState().chat.channels.find((c) => c.id === ws)?.leadId).toBe(a.agent.id)
     const ra = await call(a.c, 'chat_channels')

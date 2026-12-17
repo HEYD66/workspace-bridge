@@ -267,7 +267,8 @@ export class FileTools {
       }
       const type = d.isSymbolicLink() ? 'link' : d.isDirectory() ? 'dir' : 'file'
       const cst = type === 'file' ? await this.statOrNull(childAbs) : null
-      entries.push({ name: d.name, type, size: cst?.size, mtime: cst ? Math.round(cst.mtimeMs) : undefined })
+      // mtime 是毫秒数（老字段，不动）；modified 是和 find_files / file_info 一样的 ISO 时间
+      entries.push({ name: d.name, type, size: cst?.size, mtime: cst ? Math.round(cst.mtimeMs) : undefined, ...(cst ? { modified: new Date(cst.mtimeMs).toISOString() } : {}) })
     }
     entries.sort((a, b) => (a.type === 'dir') === (b.type === 'dir') ? a.name.localeCompare(b.name) : a.type === 'dir' ? -1 : 1)
     return { path: rel, entries, truncated }

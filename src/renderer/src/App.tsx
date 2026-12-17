@@ -2,6 +2,7 @@ import {
   Activity,
   Brain,
   CalendarClock,
+  ChevronDown,
   ChevronLeft,
   Ellipsis,
   Files,
@@ -39,11 +40,10 @@ import { Avatar, cx } from './components/ui'
 import { activeWorkspace, WorkspaceSwitcher } from './components/WorkspaceSwitcher'
 import { openFile } from './lib/editorStore'
 import { toolLabel } from './lib/format'
-import { clearNavIds, navigate, SECTIONS, useNav, type Section } from './lib/nav'
-import { focusOnCanvas } from './lib/canvasStore'
-import { cardKey } from './lib/canvasBoard'
+import { isBusy, MEMBER_STATUS_META, memberStatusOf, type MemberStatus } from './lib/memberStatus'
+import { clearNavIds, navFromRequest, navigate, useNav, type Section } from './lib/nav'
 import { isSettingsSection, RAIL_DIVIDER_AFTER, railSections, SETTINGS_GROUPS, splitLabel } from './lib/shell'
-import { applyViewport, isPhoneScreen, isPhoneSection, PHONE_KEY, PHONE_MORE, phoneShell, phoneTab, viewportContent, wantsPhoneLayout, type PhoneView } from './lib/phone'
+import { applyViewport, isPhoneScreen, isPhoneSection, isPhoneSingle, PHONE_KEY, PHONE_MORE, phoneShell, phoneTab, viewportContent, wantsPhoneLayout, type PhoneView } from './lib/phone'
 import { useBridge } from './lib/useBridge'
 import { RightPanel } from './views/RightPanel'
 import { ChatList, ChatMain, useRunningChats } from './views/ChatView'
@@ -56,10 +56,10 @@ import { MemoryEditor, MemoryList } from './views/MemoryView'
 import { SearchPanel } from './views/SearchView'
 import { NewChatView } from './views/NewChatView'
 import { OverviewView } from './views/OverviewView'
-import { CanvasRoster, CanvasView } from './views/CanvasView'
 import { ProjectsPanel } from './views/ProjectsPanel'
 import { homeId, parseHomeId, useAllTasks } from './lib/projects'
 import { onShowChanges, panelChannel, panelWorkspaceId, setRightTab } from './lib/rightPanel'
+import { showSettingsSpot, type SettingsSpot } from './lib/settingsSpot'
 import { closeTab, newTabId, onRightPanelRequest, openBrowserTab, updatePanelTabs, usePanelTabs } from './lib/rightTabs'
 import { AuditView } from './views/AuditView'
 import { PlaygroundMain, PlaygroundSide } from './views/PlaygroundView'
@@ -73,6 +73,12 @@ import { onTerminalShowRequest, TerminalPanel } from './views/TerminalView'
 import { ChangesList, ChangesMain } from './views/ChangesView'
 import { ScheduleList, ScheduleMain } from './views/SchedulesView'
 import { WorkspaceMembersDialog } from './components/WorkspaceMembersDialog'
+import { lazyPart } from './components/LazyPart'
+import { NewGroupChatDialog } from './components/NewGroupChatDialog'
+
+// 画布页（2500 行，连着 shared/canvas 和一堆小部件）首屏用不到，第一次点进画布才加载（T-31 拆包）
+const CanvasView = lazyPart('画布', () => import('./views/CanvasView').then((m) => m.CanvasView))
+const CanvasRoster = lazyPart('画布', () => import('./views/CanvasView').then((m) => m.CanvasRoster))
 
 const NAV: { id: Exclude<Section, 'settings'>; label: string; icon: typeof Files }[] = [
   { id: 'overview', label: '首页（项目、最近、概览）', icon: Home },
@@ -239,6 +245,77 @@ function CountBadge({ n, tone = 'warn' }: { n: number; tone?: 'warn' | 'accent' 
 const railButton = (on: boolean): string =>
   cx('relative flex h-[38px] w-[38px] cursor-pointer items-center justify-center rounded-[10px]', on ? 'bg-hover text-fg' : 'text-muted hover:bg-hover/60 hover:text-fg')
 
+function OnlineMembers({ agents, paused, onSelect }: {
+  agents: { id: string; name: string; color: string; active: boolean; activity?: MemberStatus }[]
+  paused: boolean
+  onSelect: (id: string) => void
+}) {
+  const [open, setOpen] = useState(false)
+  const [query, setQuery] = useState('')
+  const root = useRef<HTMLDivElement>(null)
+  const trigger = useRef<HTMLButtonElement>(null)
+  const matches = agents.filter((a) => a.name.toLowerCase().includes(query.trim().toLowerCase()))
+  const choose = (id: string) => {
+    setOpen(false)
+    trigger.current?.focus()
+    onSelect(id)
+  }
+  useEffect(() => {
+    if (!open) return
+    const dismiss = (e: Event) => {
+      if (!root.current?.contains(e.target as Node)) setOpen(false)
+    }
+    document.addEventListener('pointerdown', dismiss)
+    document.addEventListener('focusin', dismiss)
+    return () => {
+      document.removeEventListener('pointerdown', dismiss)
+      document.removeEventListener('focusin', dismiss)
+    }
+  }, [open])
+  return (
+    <div ref={root} onKeyDown={(e) => {
+      if (e.key === 'Escape' && open && !e.nativeEvent.isComposing && e.keyCode !== 229) {
+        e.stopPropagation()
+        setOpen(false)
+        trigger.current?.focus()
+      }
+    }}>
+      <button type="button" ref={trigger} data-online-picker aria-expanded={open} aria-label="在线成员" title="在线成员"
+        onClick={() => { setQuery(''); setOpen(!open) }} className="flex h-6 w-6 cursor-pointer items-center justify-center rounded-full hover:bg-hover">
+        <ChevronDown size={13} className={cx(open && 'rotate-180')} />
+      </button>
+      {open && (
+        <div data-online-list className="absolute top-full right-0 z-40 mt-1 flex max-h-[min(22rem,55vh)] w-64 flex-col rounded-lg border border-line bg-raised p-1.5 shadow-xl">
+          <div className="flex items-center justify-between px-2 py-1.5 font-medium">
+            <span>在线成员 · {agents.length}</span>
+            {paused ? <span className="text-warn">已暂停</span> : <span>选择成员查看详情</span>}
+          </div>
+          {(agents.length > 6 || query) && <input type="search" aria-label="搜索在线成员" placeholder="搜索在线成员" autoFocus
+            value={query} onChange={(e) => setQuery(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter' && !e.nativeEvent.isComposing && e.keyCode !== 229 && matches.length === 1) choose(matches[0].id)
+            }}
+            className="mb-1 h-8 shrink-0 rounded-md border border-line bg-canvas px-2 text-xs text-fg outline-none focus:border-accent" />}
+          <div className="overflow-y-auto overscroll-contain">
+            {matches.map((a) => {
+              const meta = paused ? MEMBER_STATUS_META.paused : a.activity ? MEMBER_STATUS_META[a.activity.status] : a.active ? MEMBER_STATUS_META.working : undefined
+              return (
+                <button type="button" key={a.id} data-pill-agent={a.id} aria-label={`${a.name} 的详情`} aria-description={meta?.label ?? '在线'}
+                  onClick={() => choose(a.id)} className="flex h-9 w-full cursor-pointer items-center gap-2 rounded-md px-2 text-xs text-fg hover:bg-hover focus-visible:bg-hover">
+                  <Avatar name={a.name} color={a.color} size={20} active={!paused && (a.activity ? isBusy(a.activity) : a.active)} title={a.name + '\n点一下看它的详情'} />
+                  <span className="min-w-0 flex-1 truncate text-left" title={a.name}>{a.name}</span>
+                  <span className="shrink-0 rounded-full bg-canvas px-2 py-0.5 text-[11px] text-ok" style={{ color: meta?.color }} title={meta?.hint}>{meta?.label ?? '在线'}</span>
+                </button>
+              )
+            })}
+            {!matches.length && <div role="status" className="p-3 text-center text-xs">没有匹配的在线成员</div>}
+          </div>
+        </div>
+      )}
+    </div>
+  )
+}
+
 function LayoutToggle({ title, on, onClick, children }: { title: string; on: boolean; onClick: () => void; children: ReactNode }) {
   return (
     <button
@@ -254,6 +331,9 @@ function LayoutToggle({ title, on, onClick, children }: { title: string; on: boo
 }
 
 export function App() {
+  const [pausePending, setPausePending] = useState(false)
+  const [pauseError, setPauseError] = useState('')
+  const pauseLock = useRef(false)
   const { state, events, memories, tasks, machineTasks, skills, skillsLoading, skillsError, skillWs, reloadSkills } = useBridge()
   // 任务页看当前工作区的任务板，还是「整台电脑」的（工作台切不到整台电脑，只能在任务页里这样看）
   const [taskScope, setTaskScope] = useState<TaskScope>('active')
@@ -284,6 +364,8 @@ export function App() {
   useEffect(() => applyViewport(viewportContent({ shell: inPhoneShell, remote: phoneEnv.remote || phone, screenW: phoneEnv.screenW })), [inPhoneShell, phone, phoneEnv.remote, phoneEnv.screenW])
   /** 手机版里点了列表里的一项：翻到内容那一屏（电脑版里两栏并排，这个状态没人看） */
   const toDetail = (): void => setPhoneDetail(true)
+  /** 手机版里点进去的那一项没了（删掉、吊销）：回到列表 */
+  const toList = (): void => setPhoneDetail(false)
   /** 手机版：换到另一页，从它的列表开始 */
   const phoneGo = (to: Section | 'activity' | 'more'): void => {
     setPhoneDetail(false)
@@ -465,19 +547,14 @@ export function App() {
   useEffect(() => onTerminalShowRequest(() => setPanelOpen(true)), [])
   // 往右栏里放了东西（把终端移到右栏等）而右栏收着：展开
   useEffect(() => onRightPanelRequest(() => setActivityOpen(true)), [])
-  // 主进程要求跳转（点了桌面通知）
+  // 主进程要求跳转（点了桌面通知）。画布的 id 是「事情所在的项目 id:AI id」（系统通知，T-19），原样放进导航：
+  // 画布页拿到后按 AI 的 id 找它现在真正的那张卡片，飞过去并选中，找不到会说原因，用完把 id 清掉。
+  // 这里不能自己拼「AI@项目」去找：卡片在 AI 归属的项目框里，不一定是事情所在的那个项目
   useEffect(
     () =>
       window.bridge.onNavigateRequest((t) => {
-        if (!t || !SECTIONS.includes(t.section as Section)) return
-        // 画布的 id 是「工作区id:AI id」（系统通知）：镜头飞到那张卡片并选中
-        const at = t.section === 'canvas' && t.id ? t.id.indexOf(':') : -1
-        if (at > 0) {
-          navigate({ section: 'canvas' })
-          focusOnCanvas('card', cardKey(t.id!.slice(at + 1), t.id!.slice(0, at)))
-          return
-        }
-        navigate({ section: t.section as Section, ...(t.id ? { id: t.id } : {}) })
+        const to = navFromRequest(t)
+        if (to) navigate(to)
       }),
     []
   )
@@ -502,6 +579,39 @@ export function App() {
     )
   }
 
+  // 手机、桌面和命令面板共用同一把锁，避免请求尚未返回时重复触发。
+  const changePause = async (pause: boolean) => {
+    if (pauseLock.current) return
+    pauseLock.current = true
+    setPausePending(true)
+    setPauseError('')
+    try {
+      if (pause) await window.bridge.stopAll()
+      else await window.bridge.setPaused(false)
+    } catch {
+      setPauseError(pause ? '未能确认急停结果，请检查连接和命令状态。' : '未能确认恢复结果，请检查连接后重试。')
+    } finally {
+      pauseLock.current = false
+      setPausePending(false)
+    }
+  }
+  const pauseNotice = (state.paused || pauseError) && (
+    <div data-pause-notice className="mx-2 mb-2 flex shrink-0 flex-wrap items-center gap-x-3 gap-y-1 rounded-lg border border-warn/30 bg-warn/10 px-3 py-1.5 text-xs">
+      {state.paused && <>
+        <div role="status" className="flex min-w-0 flex-1 flex-wrap items-center gap-x-3 gap-y-0.5">
+          <strong className="inline-flex items-center gap-1.5 font-medium whitespace-nowrap text-warn"><Pause size={13} />AI 已暂停</strong>
+          <span className="text-muted">{inPhoneShell ? '暂停新工具调用' : '暂停新工具调用，仍可读取输出和取消命令。恢复不会重启已取消的命令。'}</span>
+        </div>
+        <button type="button" disabled={pausePending} onClick={() => void changePause(false)}
+          className="inline-flex min-h-7 cursor-pointer items-center gap-1 rounded-md bg-warn/10 px-2 font-medium text-warn hover:bg-warn/20 disabled:opacity-50">
+          <Play size={12} />恢复 AI
+        </button>
+      </>}
+      {pauseError && <div role="alert" className="flex w-full items-center justify-between gap-2 text-bad">
+        {pauseError}<button type="button" className="shrink-0 cursor-pointer underline" onClick={() => setPauseError('')}>关闭</button>
+      </div>}
+    </div>
+  )
   // 内置的整台电脑不算添加的工作区
   const workspaces = (state.workspaces ?? []).filter((w) => w.kind !== 'machine')
   const hasWs = workspaces.length > 0
@@ -540,6 +650,16 @@ export function App() {
   const panelCh = panelChannel(state, { section, home: homeChannel || homeTask ? homeSel : undefined, navId: id })
 
   const toTeam = (teamId?: string) => navigate({ section: 'team', id: teamId })
+  /** 顶栏的状态点一下：去设置页，直接落到讲这件事的那一块（只带路，不改开关） */
+  const toSettingsSpot = (spot: SettingsSpot): void => {
+    showSettingsSpot(spot)
+    navigate({ section: 'settings' })
+  }
+  /** 顶栏的在线数、头像点一下：去团队页（给了 id 就是那个 AI 的详情），左边的名单一起展开 */
+  const toTeamFromBar = (agentId?: string): void => {
+    navigate(agentId ? { section: 'team', id: agentId } : { section: 'team' })
+    setSideOpen(true)
+  }
   const newAgent = () => toTeam('new')
 
   // 命令面板的条目：页面、AI、频道、工作区、常用操作
@@ -565,8 +685,8 @@ export function App() {
       { id: 'act:quick-open', group: '操作', title: '快速打开文件', hint: 'Ctrl+P', keywords: 'file open', run: () => setQuickOpen(true) },
       { id: 'act:terminal', group: '操作', title: '显示 / 隐藏终端', hint: 'Ctrl+`', keywords: 'terminal', run: () => setPanelOpen((v) => !v) },
       state.paused
-        ? { id: 'act:resume', group: '操作', title: '恢复 AI', keywords: 'resume', run: () => window.bridge.setPaused(false) }
-        : { id: 'act:stop', group: '操作', title: '全部停下（暂停所有 AI、取消命令）', keywords: 'stop pause', run: () => void window.bridge.stopAll() },
+        ? { id: 'act:resume', group: '操作', title: '恢复 AI', keywords: 'resume', run: () => changePause(false) }
+        : { id: 'act:stop', group: '操作', title: '全部停下（暂停所有 AI、取消命令）', keywords: 'stop pause', run: () => changePause(true) },
       state.tunnel?.status === 'running' || state.tunnel?.status === 'starting'
         ? { id: 'act:tunnel-stop', group: '操作', title: '关闭公网隧道', keywords: 'tunnel', run: () => void window.bridge.stopTunnel() }
         : { id: 'act:tunnel-start', group: '操作', title: '启动公网隧道', keywords: 'tunnel cloudflared', run: () => void window.bridge.startTunnel() }
@@ -577,7 +697,11 @@ export function App() {
   /** 活动流点路径：用事件记下的工作区；旧事件没有 workspaceId 时按当前工作区 */
   const openFromEvent = (path: string, ev: ActivityEvent) => {
     const workspaceId = ev.workspaceId ?? state.activeWorkspaceId
-    if (workspaceId) openFile({ workspaceId, path })
+    if (workspaceId) {
+      openFile({ workspaceId, path })
+      setPhoneView('main')
+      setPhoneDetail(true)
+    }
   }
 
   const clickNav = (s: Section) => {
@@ -670,7 +794,18 @@ export function App() {
           }}
         />
       )
-    if (section === 'memory') return <MemoryList state={state} memories={memories} selected={id} onSelect={(m) => navigate({ section: 'memory', id: m })} />
+    if (section === 'memory')
+      return (
+        <MemoryList
+          state={state}
+          memories={memories}
+          selected={id}
+          onSelect={(m) => {
+            navigate({ section: 'memory', id: m })
+            toDetail()
+          }}
+        />
+      )
     if (section === 'skills')
       return (
         <SkillList
@@ -679,13 +814,26 @@ export function App() {
           loading={skillsLoading}
           error={skillsError}
           selected={id}
-          onSelect={(s) => navigate({ section: 'skills', id: s })}
+          onSelect={(s) => {
+            navigate({ section: 'skills', id: s })
+            toDetail()
+          }}
           onRetry={() => void reloadSkills()}
           viewing={skillWs}
         />
       )
-    if (section === 'playground') return <PlaygroundSide state={state} selected={id} />
-    if (section === 'team') return <TeamList state={state} selected={teamSel} onSelect={(sel) => toTeam(teamIdOf(sel))} />
+    if (section === 'playground') return <PlaygroundSide state={state} selected={id} onPick={toDetail} />
+    if (section === 'team')
+      return (
+        <TeamList
+          state={state}
+          selected={teamSel}
+          onSelect={(sel) => {
+            toTeam(teamIdOf(sel))
+            toDetail()
+          }}
+        />
+      )
     if (section === 'canvas') return <CanvasRoster state={state} events={events} tasksByWs={tasksByWs} />
     return null
   })()
@@ -723,8 +871,30 @@ export function App() {
       if (teamSel?.kind === 'new-agent') return <NewAgent state={state} onCreated={(agentId) => toTeam(agentId)} />
       if (teamSel?.kind === 'new-role')
         return <RoleEditor key="new" state={state} onSaved={(roleId) => toTeam(`role:${roleId}`)} onRemoved={() => toTeam(undefined)} />
-      if (teamAgent) return <AgentDetail state={state} agent={teamAgent} onRemoved={() => toTeam(undefined)} />
-      if (teamRole) return <RoleEditor state={state} role={teamRole} onSaved={() => {}} onRemoved={() => toTeam(undefined)} />
+      if (teamAgent)
+        return (
+          <AgentDetail
+            key={teamAgent.id}
+            state={state}
+            agent={teamAgent}
+            onRemoved={() => {
+              toTeam(undefined)
+              toList()
+            }}
+          />
+        )
+      if (teamRole)
+        return (
+          <RoleEditor
+            state={state}
+            role={teamRole}
+            onSaved={() => {}}
+            onRemoved={() => {
+              toTeam(undefined)
+              toList()
+            }}
+          />
+        )
       return <TeamEmpty />
     }
     // 对话页不要求工作区：内置 AI 的列表、新建引导都能看
@@ -765,7 +935,10 @@ export function App() {
           state={state}
           memory={memory}
           onSaved={(m) => navigate({ section: 'memory', id: m })}
-          onDeleted={() => navigate({ section: 'memory', id: undefined })}
+          onDeleted={() => {
+            navigate({ section: 'memory', id: undefined })
+            toList()
+          }}
         />
       )
     return <Welcome state={state} onNewAgent={newAgent} />
@@ -791,7 +964,9 @@ export function App() {
     const tab = phoneTab(section, phoneView)
     const totals = chatTotals(state)
     // 任务页点进去要有任务才有内容；没有（刚删掉）就回到列表
-    const detail = phoneView === 'main' && phoneDetail && !(section === 'tasks' && !task)
+    // 设置、审计日志这类左边没有列表的页面：整页就是内容，不分两屏
+    const single = phoneView === 'main' && isPhoneSingle(section)
+    const detail = phoneView === 'main' && !single && phoneDetail && !(section === 'tasks' && !task)
     const label = (s: Section): string => (s === 'settings' ? '设置' : splitLabel(NAV.find((n) => n.id === s)?.label ?? s).text)
     const title = phoneView === 'activity' ? '活动' : phoneView === 'more' ? '更多' : phoneView === 'panel' ? '变更和任务' : section === 'overview' ? '' : label(section)
     const back = phoneView === 'panel' || detail
@@ -801,8 +976,9 @@ export function App() {
       { id: 'activity', text: '活动', icon: Activity },
       { id: 'more', text: '更多', icon: Ellipsis }
     ]
+    // h-screen 是给不认 dvh 的老内核浏览器的退路（行内的 100dvh 不认时整条丢掉，就用 100vh）
     return (
-      <div data-phone-shell={detail ? 'detail' : phoneView} className="flex flex-col bg-shell" style={{ height: '100dvh' }}>
+      <div data-phone-shell={detail ? 'detail' : phoneView} className="flex h-screen flex-col bg-shell" style={{ height: '100dvh' }}>
         <header className="flex h-12 shrink-0 items-center gap-2 px-3">
           {back ? (
             <button
@@ -827,22 +1003,28 @@ export function App() {
             </button>
           )}
           {!back && (
-            <span data-phone-online className="flex h-7 shrink-0 items-center gap-1.5 rounded-full border border-line px-2.5 text-[12px] whitespace-nowrap text-muted">
+            <button
+              data-phone-online
+              aria-label="去团队与职位看全部 AI"
+              onClick={() => phoneGo('team')}
+              className="flex h-7 shrink-0 cursor-pointer items-center gap-1.5 rounded-full border border-line px-2.5 text-[12px] whitespace-nowrap text-muted active:bg-hover"
+            >
               <span className={cx('h-1.5 w-1.5 rounded-full', state.running ? (state.paused ? 'bg-warn' : 'bg-ok') : 'bg-bad')} />
               {state.running ? `${state.presence.length} / ${state.agents.length} 在线` : '服务未运行'}
-            </span>
+            </button>
           )}
           {/* 「全部停下」哪一页都在：手机上最要紧的就是它 */}
           <button
             data-phone-stop
-            onClick={() => void (state.paused ? window.bridge.setPaused(false) : window.bridge.stopAll())}
+            disabled={pausePending}
+            onClick={() => void changePause(!state.paused)}
             className={cx('flex h-8 shrink-0 cursor-pointer items-center gap-1.5 rounded-full px-3 text-[12.5px] font-medium whitespace-nowrap', state.paused ? 'bg-ok/15 text-ok' : 'border border-line text-bad')}
           >
             {state.paused ? <Play size={12} /> : <Pause size={12} />}
             {state.paused ? '恢复 AI' : '全部停下'}
           </button>
         </header>
-        {state.paused && <div className="mx-2 mb-2 shrink-0 rounded-lg border border-warn/30 bg-warn/10 px-3 py-1.5 text-xs text-warn">已暂停：所有 AI 的新工具调用都会被拒绝，直到你点「恢复 AI」。</div>}
+        {pauseNotice}
         <div className="min-h-0 flex-1 overflow-hidden rounded-t-2xl border-t border-line bg-canvas">
           {phoneView === 'activity' && <ActivityPanel bare state={state} events={events} channel={panelCh} onOpenFile={openFromEvent} onClose={() => undefined} />}
           {phoneView === 'panel' && (
@@ -880,10 +1062,37 @@ export function App() {
                 <PanelLeft size={18} strokeWidth={1.7} className="shrink-0" />
                 整个界面都用电脑版样子
               </button>
-              <div className="px-3 pt-2 text-[12px] leading-relaxed text-faint">标了「电脑版样子」的页面还没按手机排，点进去和电脑上一样，要放大看。终端和内置浏览器手机上用不了。</div>
+              <div className="px-3 pt-2 text-[12px] leading-relaxed text-faint">终端和内置浏览器手机上用不了；想看完整多栏界面可以点上面切到电脑版样子。</div>
             </div>
           )}
-          {phoneView === 'main' && (detail ? <div data-phone-detail className="h-full overflow-hidden">{main}</div> : <div data-phone-list className="h-full overflow-hidden bg-panel">{otherSide}</div>)}
+          {phoneView === 'main' &&
+            (single ? (
+              section === 'canvas' ? (
+                // 画布自己管拖动和缩放，占满这一屏；外面不能滚
+                <div data-phone-single data-canvas-keep className="relative h-full overflow-hidden">
+                  <CanvasView state={state} events={events} tasksByWs={tasksByWs} hidden={false} />
+                </div>
+              ) : (
+                <div data-phone-single className="h-full overflow-auto">
+                  {main}
+                </div>
+              )
+            ) : detail ? (
+              // 和电脑版一个规矩：对话、群聊、代码编辑区自己管滚动，别的页面由外面这一层滚（不然表单长了下面的够不着）
+              <div data-phone-detail className={cx('h-full', editorSection || section === 'chat' || section === 'group' || homeChannel ? 'overflow-hidden' : 'overflow-auto')}>
+                {editorSection ? (hasWs ? <EditorArea state={state} events={events} onAllClosed={toList} /> : <Welcome state={state} onNewAgent={newAgent} />) : main}
+              </div>
+            ) : (
+              <div data-phone-list className="h-full overflow-hidden bg-panel">
+                {section === 'files' ? (
+                  <ExplorerPanel state={state} events={events} onOpenFile={toDetail} />
+                ) : section === 'search' ? (
+                  <SearchPanel state={state} onOpenMatch={toDetail} />
+                ) : (
+                  otherSide
+                )}
+              </div>
+            ))}
         </div>
         {!back && (
           <nav aria-label="页面" data-phone-tabs className="flex shrink-0 border-t border-line bg-shell" style={{ paddingBottom: 'env(safe-area-inset-bottom)' }}>
@@ -904,6 +1113,10 @@ export function App() {
             ))}
           </nav>
         )}
+        {/* 手机上也要能起名、挑人：「新建群聊 / 另起一个群」的框。不挂的话加号只能走兜底，直接建一个名字现起的群 */}
+        <NewGroupChatDialog state={state} />
+        {/* 「成员 / 添加 AI」的框（这个项目给哪些 AI 用）也要挂：不挂的话群头、设置页、活动栏上的入口在手机上点了什么反应都没有 */}
+        <WorkspaceMembersDialog state={state} />
       </div>
     )
   }
@@ -918,78 +1131,101 @@ export function App() {
         <WorkspaceSwitcher state={state} />
         {/* 这一段空白是拖动窗口的地方（系统标题栏去掉了） */}
         <div data-drag-area className="h-full min-w-10 flex-1" />
-        <div data-status-pills className="app-no-drag flex min-w-0 items-center justify-end gap-1.5 overflow-hidden text-[11px] whitespace-nowrap text-muted">
-          {running.length > 0 && (
-            <span className="flex min-w-0 items-center gap-1 text-accent">
-              <Loader2 size={10} className="shrink-0 animate-spin" />
-              <span className="max-w-[260px] truncate">{running.map((e) => `${e.agentName} 正在${toolLabel(e.tool)}`).join('，')}</span>
-            </span>
-          )}
-          {runningChats.length > 0 && (
+        <div data-status-pills className="flex min-w-0 items-center gap-1.5">
+          <div className="app-no-drag flex min-w-0 items-center justify-end gap-1.5 overflow-hidden text-[11px] whitespace-nowrap text-muted">
+            {running.length > 0 && (
+              <button
+                data-pill="running"
+                title="点一下打开右栏的「活动」，看它们正在做什么"
+                onClick={() => {
+                  setActivityOpen(true)
+                  setRightTab('activity')
+                }}
+                className="flex h-6 min-w-0 cursor-pointer items-center gap-1 rounded-full px-1.5 text-accent hover:bg-hover"
+              >
+                <Loader2 size={10} className="shrink-0 animate-spin" />
+                <span className="max-w-[260px] truncate">{running.map((e) => `${e.agentName} 正在${toolLabel(e.tool)}`).join('，')}</span>
+              </button>
+            )}
+            {runningChats.length > 0 && (
+              <button
+                className="flex h-6 shrink-0 cursor-pointer items-center gap-1 rounded-full border border-line px-2 text-accent hover:bg-hover"
+                onClick={() => navigate(runningChats.length === 1 ? { section: 'chat', id: runningChats[0] } : { section: 'chat' })}
+              >
+                <Loader2 size={10} className="animate-spin" />
+                {runningChats.length} 个内置 AI 运行中
+              </button>
+            )}
+            {reviewCount > 0 && (
+              <button
+                className="flex h-6 shrink-0 cursor-pointer items-center rounded-full border border-line px-2 text-warn hover:bg-hover"
+                onClick={() => {
+                  // 待审查的都在「整台电脑」的任务板上时，直接切过去
+                  const next: TaskScope = activeReview > 0 ? 'active' : 'machine'
+                  if (next === taskScope) return navigate({ section: 'tasks' })
+                  setTaskScope(next)
+                  navigate({ section: 'tasks', id: undefined })
+                }}
+              >
+                {reviewCount} 个任务待审查
+              </button>
+            )}
+            {remoteView.state !== 'off' && (
+              <button
+                className={cx(
+                  'flex h-6 shrink-0 cursor-pointer items-center gap-1 rounded-full border border-line px-2 hover:bg-hover',
+                  remoteView.state === 'on' ? 'text-ok' : remoteView.state === 'error' ? 'text-bad' : 'text-warn'
+                )}
+                data-pill="remote"
+                title="远端查看开着：有链接的人能在浏览器里操作这个工作台。点这里去设置里的「远端查看」看链接或关掉"
+                onClick={() => toSettingsSpot('remote')}
+              >
+                <Smartphone size={11} />
+                {REMOTE_VIEW_LABEL[remoteView.state]}
+                {remoteView.visits > 0 && ` · 打开过 ${remoteView.visits} 次`}
+              </button>
+            )}
+            {state.lanEnabled && (
+              <button
+                data-pill="lan"
+                className="flex h-6 shrink-0 cursor-pointer items-center gap-1 rounded-full border border-line px-2 text-accent hover:bg-hover"
+                title={`${state.urls.lan.join('\n') || '局域网已开启'}\n点一下去设置里的「局域网」`}
+                onClick={() => toSettingsSpot('lan')}
+              >
+                <Wifi size={11} />
+                局域网
+              </button>
+            )}
+            {state.tunnel.status === 'running' && (
+              <button
+                data-pill="tunnel"
+                className="flex h-6 shrink-0 cursor-pointer items-center gap-1 rounded-full border border-line px-2 text-ok hover:bg-hover"
+                title={`${state.urls.public ?? state.tunnel.url ?? '公网隧道运行中'}\n点一下去设置里的「公网隧道」`}
+                onClick={() => toSettingsSpot('tunnel')}
+              >
+                <Globe size={11} />
+                公网
+              </button>
+            )}
+          </div>
+          <div className={cx('app-no-drag relative flex shrink-0 items-center rounded-full border text-[11px] tabular-nums', state.paused ? 'border-warn/30 bg-warn/10 text-warn' : 'border-line bg-panel text-muted')}>
             <button
-              className="flex h-6 shrink-0 cursor-pointer items-center gap-1 rounded-full border border-line px-2 text-accent hover:bg-hover"
-              onClick={() => navigate(runningChats.length === 1 ? { section: 'chat', id: runningChats[0] } : { section: 'chat' })}
+              data-pill="online"
+              className="flex h-6 shrink-0 cursor-pointer items-center gap-1.5 rounded-full px-2 hover:bg-hover"
+              title={state.running ? `MCP 服务地址：${state.mcpUrl}\n点一下去「团队与职位」看全部 AI` : `${state.error ?? '服务未运行'}\n点一下去设置`}
+              onClick={() => (state.running ? toTeamFromBar() : navigate({ section: 'settings' }))}
             >
-              <Loader2 size={10} className="animate-spin" />
-              {runningChats.length} 个内置 AI 运行中
+              <span className={cx('h-1.5 w-1.5 rounded-full', state.running ? (state.paused ? 'bg-warn' : 'bg-ok') : 'bg-bad')} />
+              <span className="max-w-40 truncate">{state.running ? `${state.presence.length} / ${state.agents.length} 个 AI 在线` : (state.error ?? '服务未运行')}</span>
             </button>
-          )}
-          {reviewCount > 0 && (
-            <button
-              className="flex h-6 shrink-0 cursor-pointer items-center rounded-full border border-line px-2 text-warn hover:bg-hover"
-              onClick={() => {
-                // 待审查的都在「整台电脑」的任务板上时，直接切过去
-                const next: TaskScope = activeReview > 0 ? 'active' : 'machine'
-                if (next === taskScope) return navigate({ section: 'tasks' })
-                setTaskScope(next)
-                navigate({ section: 'tasks', id: undefined })
-              }}
-            >
-              {reviewCount} 个任务待审查
-            </button>
-          )}
-          {remoteView.state !== 'off' && (
-            <button
-              className={cx(
-                'flex h-6 shrink-0 cursor-pointer items-center gap-1 rounded-full border border-line px-2 hover:bg-hover',
-                remoteView.state === 'on' ? 'text-ok' : remoteView.state === 'error' ? 'text-bad' : 'text-warn'
-              )}
-              title="远端查看开着：有链接的人能在浏览器里操作这个工作台。点这里去设置里看链接或关掉"
-              onClick={() => navigate({ section: 'settings' })}
-            >
-              <Smartphone size={11} />
-              {REMOTE_VIEW_LABEL[remoteView.state]}
-              {remoteView.visits > 0 && ` · 打开过 ${remoteView.visits} 次`}
-            </button>
-          )}
-          {state.lanEnabled && (
-            <span className="flex h-6 shrink-0 items-center gap-1 rounded-full border border-line px-2 text-accent" title={state.urls.lan.join('\n') || '局域网已开启'}>
-              <Wifi size={11} />
-              局域网
-            </span>
-          )}
-          {state.tunnel.status === 'running' && (
-            <span className="flex h-6 shrink-0 items-center gap-1 rounded-full border border-line px-2 text-ok" title={state.urls.public ?? state.tunnel.url ?? '公网隧道运行中'}>
-              <Globe size={11} />
-              公网
-            </span>
-          )}
-          <span
-            className="flex h-6 shrink-0 items-center gap-1.5 rounded-full border border-line px-2"
-            title={state.running ? `MCP 服务地址：${state.mcpUrl}` : (state.error ?? '服务未运行')}
-          >
-            <span className={cx('h-1.5 w-1.5 rounded-full', state.running ? (state.paused ? 'bg-warn' : 'bg-ok') : 'bg-bad')} />
-            {state.running ? `${state.presence.length} / ${state.agents.length} 个 AI 在线` : (state.error ?? '服务未运行')}
-          </span>
+            {state.presence.length > 0 && (
+              <OnlineMembers onSelect={toTeamFromBar} paused={state.paused} agents={state.agents
+                .filter((a) => state.presence.some((p) => p.agentId === a.id))
+                .map((a) => ({ id: a.id, name: a.name, color: a.color, activity: memberStatusOf(state, a.id), active: running.some((e) => e.agentId === a.id) }))} />
+            )}
+          </div>
         </div>
         <div className="app-no-drag flex shrink-0 items-center gap-2">
-          <div className="flex items-center -space-x-1">
-            {state.agents
-              .filter((a) => state.presence.some((p) => p.agentId === a.id))
-              .map((a) => (
-                <Avatar key={a.id} name={a.name} color={a.color} size={22} active={running.some((e) => e.agentId === a.id)} />
-              ))}
-          </div>
           <div className="flex items-center">
             <LayoutToggle title={panelOpen ? '收起终端（Ctrl+`）' : '打开终端（Ctrl+`）'} on={panelOpen} onClick={() => setPanelOpen((v) => !v)}>
               <PanelBottom size={15} />
@@ -1000,11 +1236,12 @@ export function App() {
           </div>
           <button
             // 「全部停下」= 暂停 + 取消正在跑的命令；恢复只解除暂停
-            onClick={() => void (state.paused ? window.bridge.setPaused(false) : window.bridge.stopAll())}
+            disabled={pausePending}
+            onClick={() => void changePause(!state.paused)}
             title={state.paused ? '恢复后 AI 可以继续调用工具' : '立刻让所有 AI 的工具调用返回「已暂停」，取消正在跑的命令'}
             className={cx(
-              'flex h-7 cursor-pointer items-center gap-1.5 rounded-full px-3 text-xs font-medium',
-              state.paused ? 'bg-ok/15 text-ok hover:bg-ok/25' : 'border border-line text-bad hover:border-bad/50 hover:bg-bad/10'
+              'flex h-7 cursor-pointer items-center gap-1.5 rounded-full border px-3 text-xs font-medium transition-colors disabled:opacity-60',
+              state.paused ? 'border-ok/30 bg-ok/15 text-ok hover:bg-ok/25' : 'border-bad/25 bg-bad/5 text-bad hover:border-bad/50 hover:bg-bad/10'
             )}
           >
             {state.paused ? <Play size={12} /> : <Pause size={12} />}
@@ -1012,11 +1249,7 @@ export function App() {
           </button>
         </div>
       </header>
-      {state.paused && (
-        <div className="mx-2 mb-2 shrink-0 rounded-lg border border-warn/30 bg-warn/10 px-3 py-1.5 text-xs text-warn">
-          已暂停：所有 AI 的新工具调用都会被拒绝（读命令输出、取消命令除外），直到你点「恢复 AI」。
-        </div>
-      )}
+      {pauseNotice}
 
       <div className="flex min-h-0 flex-1">
         {/* 图标栏：干活用的页面都在这里（首页、任务、定时任务，一条线，然后是对话、文件、搜索、改动、AI 命令）；管理和配置用的在左下角的齿轮里 */}
@@ -1225,6 +1458,7 @@ export function App() {
       <OAuthApproval state={state} />
       {/* 加工作区时选哪些 AI 能用；设置页的工作区行上也能打开 */}
       <WorkspaceMembersDialog state={state} />
+      <NewGroupChatDialog state={state} />
     </div>
   )
 }

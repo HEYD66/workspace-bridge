@@ -1,34 +1,32 @@
-// 对话里模型输出的 Markdown：marked 转 HTML，DOMPurify 清掉脚本、事件属性和危险链接
+// 对话里模型输出的 Markdown：先识别本机路径与项目相对路径候选，再经 marked + DOMPurify 清洗
 import createDOMPurify from 'dompurify'
-import { Marked } from 'marked'
-
-const marked = new Marked({ gfm: true, breaks: true })
+import { parseMarkdownWithLocalLinks } from './markdownLinks'
 
 // 单独一个实例，钩子不影响别处
 const purify = createDOMPurify(window)
 purify.addHook('afterSanitizeAttributes', (node) => {
-  // 链接交给系统浏览器：主进程只放行新窗口打开的 http(s) 地址，页面内跳转一律拦下
+  // 普通外链交给系统浏览器（主进程只放行 http(s)）；本机文件链接走页面内委托点击，不开新窗口
   if (node.tagName === 'A' && node.hasAttribute('href')) {
-    node.setAttribute('target', '_blank')
-    node.setAttribute('rel', 'noopener noreferrer')
+    if (node.hasAttribute('data-local-path')) {
+      node.removeAttribute('target')
+      node.removeAttribute('rel')
+    } else {
+      node.setAttribute('target', '_blank')
+      node.setAttribute('rel', 'noopener noreferrer')
+    }
   }
 })
-
-function escapeHtml(s: string): string {
-  return s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
-}
 
 /** Markdown → 清洗过的 HTML，可以直接放进 dangerouslySetInnerHTML */
 export function renderMarkdown(src: string): string {
   if (!src) return ''
-  let html: string
-  try {
-    html = marked.parse(src, { async: false })
-  } catch {
-    html = `<pre><code>${escapeHtml(src)}</code></pre>`
-  }
+  const html = parseMarkdownWithLocalLinks(src)
   // 图片不显示：CSP 不放行外部图片，留着只会是破图
-  return purify.sanitize(html, { FORBID_TAGS: ['style', 'img', 'form', 'button', 'iframe'], FORBID_ATTR: ['style'] })
+  return purify.sanitize(html, {
+    ADD_ATTR: ['data-local-path', 'data-rel-path', 'title'],
+    FORBID_TAGS: ['style', 'img', 'form', 'button', 'iframe'],
+    FORBID_ATTR: ['style']
+  })
 }
 
 /** 渲染结果的样式（没有 typography 插件，用子元素选择器写） */
@@ -42,6 +40,8 @@ export const MARKDOWN_CLASS = [
   '[&_h4]:mt-3 [&_h4]:mb-1 [&_h4]:font-semibold',
   '[&_ul]:my-2 [&_ul]:list-disc [&_ul]:pl-5 [&_ol]:my-2 [&_ol]:list-decimal [&_ol]:pl-5 [&_li]:my-0.5',
   '[&_a]:text-accent [&_a]:underline [&_a]:underline-offset-2',
+  '[&_.wb-local-link]:cursor-pointer [&_.wb-local-link]:text-accent [&_.wb-local-link]:underline [&_.wb-local-link]:underline-offset-2 [&_.wb-local-link_code]:text-accent',
+  '[&_.wb-unopenable-hint]:text-[11px] [&_.wb-unopenable-hint]:text-muted',
   '[&_strong]:font-semibold',
   '[&_blockquote]:my-2 [&_blockquote]:border-l-2 [&_blockquote]:border-line [&_blockquote]:pl-3 [&_blockquote]:text-muted',
   '[&_hr]:my-3 [&_hr]:border-line-soft',

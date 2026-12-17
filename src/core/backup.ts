@@ -161,7 +161,10 @@ export function parseBackup(text: string): SanitizedBackup {
       token,
       createdAt: typeof a.createdAt === 'number' && Number.isFinite(a.createdAt) ? a.createdAt : Date.now(),
       ...(ID_RE.test(str(a.roleId)) ? { roleId: str(a.roleId) } : {}),
-      ...(machineAccess ? { machineAccess: true } : {})
+      ...(machineAccess ? { machineAccess: true } : {}),
+      ...(a.lite === undefined || a.lite === false ? {} : a.lite === true ? { lite: true } : { lite: 'chat' }),
+      ...(a.toolMode === 'lazy' ? { toolMode: 'lazy' as const } : {}),
+      ...(a.client === 'gemini-web' || a.client === 'arena' ? { client: a.client } : {})
     })
   }
 
@@ -305,7 +308,10 @@ export function planImport(
       token,
       createdAt: local?.createdAt ?? a.createdAt,
       ...(roleId ? { roleId } : {}),
-      ...(machineAccess ? { machineAccess: true } : {})
+      ...(machineAccess ? { machineAccess: true } : {}),
+      ...(a.lite === undefined || a.lite === false ? {} : a.lite === true ? { lite: true } : { lite: 'chat' }),
+      ...(a.toolMode === 'lazy' ? { toolMode: 'lazy' as const } : {}),
+      ...(a.client === 'gemini-web' || a.client === 'arena' ? { client: a.client } : {})
     }
     if (local) {
       agents[i] = next

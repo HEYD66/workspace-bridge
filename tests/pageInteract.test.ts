@@ -61,15 +61,19 @@ describe.skipIf(!browser)('隔离真实网页', () => {
   }
   it('点击、滚动、截图及诊断，结束删除隔离 profile', async () => {
     const { backend, query } = await fixture()
-    const shot = await backend.capturePage({ ...query, actions: [{ type: 'click', x: 20, y: 20 }, { type: 'click', selector: '#go' }, { type: 'scroll', dy: 500 }, { type: 'wait', ms: 100 }], diagnostics: true })
-    expect(shot.png.subarray(1, 4).toString()).toBe('PNG')
-    expect(shot.diagnostics?.console.filter((s) => s.includes('clicked')).length).toBe(2)
-    expect(shot.png.readUInt32BE(16)).toBe(800)
-    expect(shot.png.readUInt32BE(20)).toBe(600)
-    expect(shot.diagnostics?.console.join(' ')).toContain('scrolled:500')
-    expect(shot.diagnostics?.exceptions.join(' ')).toContain('fixture exception')
-    expect(shot.diagnostics?.network.join(' ')).toContain('404')
-    expect(await fsp.readdir(root)).toEqual([])
+    const lookup = vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(Response.json([]))
+    try {
+      const shot = await backend.capturePage({ ...query, actions: [{ type: 'click', x: 20, y: 20 }, { type: 'click', selector: '#go' }, { type: 'scroll', dy: 500 }, { type: 'wait', ms: 100 }], diagnostics: true })
+      expect(lookup.mock.calls.length).toBeGreaterThan(1)
+      expect(shot.png.subarray(1, 4).toString()).toBe('PNG')
+      expect(shot.diagnostics?.console.filter((s) => s.includes('clicked')).length).toBe(2)
+      expect(shot.png.readUInt32BE(16)).toBe(800)
+      expect(shot.png.readUInt32BE(20)).toBe(600)
+      expect(shot.diagnostics?.console.join(' ')).toContain('scrolled:500')
+      expect(shot.diagnostics?.exceptions.join(' ')).toContain('fixture exception')
+      expect(shot.diagnostics?.network.join(' ')).toContain('404')
+      expect(await fsp.readdir(root)).toEqual([])
+    } finally { lookup.mockRestore() }
   }, REAL_BROWSER_TIMEOUT_MS)
   it('取消操作与无效 selector 均清理隔离 profile', async () => {
     const { backend, query } = await fixture()
@@ -127,7 +131,7 @@ describe.skipIf(!browser)('隔离真实网页', () => {
       await new Promise((r) => setTimeout(r, 50))
     }
     await new Promise((r) => setTimeout(r, 1500))
-    const script = "$p=Get-CimInstance Win32_Process | Where-Object { $_.Name -eq 'msedge.exe' -and $_.CommandLine -like '*" + root.replace(/'/g, "''") + "*' -and $_.CommandLine -notlike '*--type=*' }; if(!$p){throw 'missing test browser'}; foreach($b in $p){Stop-Process -Id $b.ProcessId -Force}"
+    const script = "$p=Get-CimInstance Win32_Process | Where-Object { $_.ExecutablePath -eq '" + browser!.replace(/'/g, "''") + "' -and $_.CommandLine -like '*" + root.replace(/'/g, "''") + "*' -and $_.CommandLine -notlike '*--type=*' }; if(!$p){throw 'missing test browser'}; foreach($b in $p){Stop-Process -Id $b.ProcessId -Force}"
     await promisify(execFile)('powershell.exe', ['-NoProfile', '-Command', script], { windowsHide: true })
     expect(await outcome).not.toBe('resolved')
     expect(await fsp.readdir(root)).toEqual([])

@@ -105,6 +105,41 @@ describe('CanvasStore 的撤销', () => {
     expect(store.get(W).notes.find((n) => n.id === 'n_b')?.text).toBe('写周报')
   })
 
+  it('1 秒内你改、AI 改、你又改同一张便签：不并成一步；撤销退回 AI 那一版，不会越过它退回最早的内容', () => {
+    setup()
+    store.update(W, [{ op: 'editNote', id: 'n_a', text: '你第一次改' }], me, 75_000)
+    store.update(W, [{ op: 'editNote', id: 'n_a', text: 'AI 夹在中间改' }], ai, 75_200)
+    store.update(W, [{ op: 'editNote', id: 'n_a', text: '你第二次改' }], me, 75_400)
+    // 接不上（上一笔之后是「你第一次改」，这一笔之前是「AI 夹在中间改」）：两步
+    expect(store.undoState().count).toBe(2)
+    const r = store.undo()
+    expect(r.status).toBe('done')
+    expect(store.get(W).notes.find((n) => n.id === 'n_a')?.text).toBe('AI 夹在中间改')
+    // 更早那一步（买菜 → 你第一次改）之后被 AI 改过：不硬撤，AI 那一版还在
+    const r2 = store.undo()
+    expect(r2.status).toBe('conflict')
+    expect(r2.skipped).toEqual(['便签「你第一次改」（之后又被改过）'])
+    expect(store.get(W).notes.find((n) => n.id === 'n_a')?.text).toBe('AI 夹在中间改')
+    expect(store.undoState()).toEqual({ canUndo: false, count: 0 })
+  })
+
+  it('1 秒内你连着改同一张便签两次、中间没人动它：还是一步，撤回最早的内容；AI 夹着改的是另一张便签也照旧并成一步，撤销不碰 AI 那张', () => {
+    setup()
+    store.update(W, [{ op: 'editNote', id: 'n_a', text: '改一' }], me, 76_000)
+    store.update(W, [{ op: 'editNote', id: 'n_a', text: '改二' }], me, 76_300)
+    expect(store.undoState().count).toBe(1)
+    expect(store.undo().status).toBe('done')
+    expect(store.get(W).notes.find((n) => n.id === 'n_a')?.text).toBe('买菜')
+    // 你改 n_a，AI 改 n_b，你再改 n_a：n_a 自己是接得上的，照旧并成一步；AI 改的 n_b 不在这一步里，撤销不碰它
+    store.update(W, [{ op: 'editNote', id: 'n_a', text: '改三' }], me, 78_000)
+    store.update(W, [{ op: 'editNote', id: 'n_b', text: 'AI 改了另一张' }], ai, 78_200)
+    store.update(W, [{ op: 'editNote', id: 'n_a', text: '改四' }], me, 78_400)
+    expect(store.undoState().count).toBe(1)
+    expect(store.undo().status).toBe('done')
+    expect(store.get(W).notes.find((n) => n.id === 'n_a')?.text).toBe('买菜')
+    expect(store.get(W).notes.find((n) => n.id === 'n_b')?.text).toBe('AI 改了另一张')
+  })
+
   it('一步里有的被 AI 改过、有的没有：能撤的撤，没撤的列出来', () => {
     setup()
     store.update(CANVAS_ALL, [{ op: 'move', nodes: [{ id: 'a1', x: 7, y: 7 }, { id: 'a2', x: 8, y: 8 }] }], me, 80_000)

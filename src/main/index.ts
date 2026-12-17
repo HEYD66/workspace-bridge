@@ -18,17 +18,20 @@ import { browserHost, browserStatus, clearBrowserData, prepareBrowserTab, setBro
 import type { MemoryInput, RemoteViewStatus, TaskInput, TunnelSettingsPatch } from '../shared/api'
 import type { AuditQuery } from '../core/auditReader'
 import type { ScheduleInput } from '../core/scheduler'
-import type { Agent, GroupMessage, Role, SkillInput, TaskStatus } from '../core/types'
+import type { AgentCreateExtra, AgentPatch, GroupMessage, Role, SkillInput, TaskStatus } from '../core/types'
 import type { SkillImportOptions } from '../core/skillImport'
 import { decodeImageBase64 } from '../core/chatAttachments'
 import type { GroupChatSendInput } from '../shared/api'
 import type { CanvasOp } from '../shared/canvasDoc'
-import { AttentionTracker, attentionMessage, collectAttention } from '../shared/attentionNotify'
+import { AttentionTracker, attentionMessage, attentionNavId, collectAttention } from '../shared/attentionNotify'
+import { LOCAL_ONLY_CHANNELS, remoteCallRefusal } from '../shared/localFileLink'
+import { checkWorkspaceRelativePaths, openLocalFile } from '../core/localFileOpen'
 // ===== 内置 AI（mcp-layer） =====
 import { net, safeStorage } from 'electron'
 import { bridgeHost, LlmService } from '../core/llm/service'
+import { detectAgents as detectAcpAgents } from '../core/llm/acp'
 import type { SecretBox } from '../core/llm/store'
-import type { AgentModel, ProviderInput } from '../core/types'
+import { DEFAULT_COMPACTION_SETTINGS, type AgentModel, type CompactionModelRef, type CompactionSettings, type GroupCompactionOptions, type ProviderInput } from '../core/types'
 
 const here = path.dirname(fileURLToPath(import.meta.url))
 let win: BrowserWindow | null = null
@@ -65,22 +68,7 @@ const remoteLanAddrs = (): string[] => (process.env.WB_REMOTE_LAN_ADDRS ? proces
 const invokers = new Map<string, (...args: unknown[]) => unknown>()
 const senders = new Map<string, (...args: unknown[]) => void>()
 /** 这些通道会在电脑上弹系统对话框、打开资源管理器或写电脑的剪贴板，远端的浏览器看不到也用不上 */
-const LOCAL_ONLY = new Set([
-  'workspace:add',
-  'workspace:choose',
-  'workspace:open',
-  'files:reveal',
-  'skill:open',
-  'skill:pickImport',
-  'audit:export',
-  'backup:export',
-  'backup:pickImport',
-  'diagnostics:save',
-  'clipboard:write',
-  'app:unsaved',
-  'browser:prepare',
-  'browser:setPrefs'
-])
+const LOCAL_ONLY = new Set<string>(LOCAL_ONLY_CHANNELS)
 
 // 便携模式和测试用独立的数据目录时，Electron 的 userData（单实例锁、缓存）也放进去，
 // 这样冒烟测试能和正在运行的正式实例同时跑。必须在 requestSingleInstanceLock 之前设置
@@ -168,7 +156,7 @@ function createWindow(): void {
   setupBrowserTabs(win, (channel, payload) => {
     if (win && !win.isDestroyed()) win.webContents.send(channel, payload)
   })
-  win.once('ready-to-show', () => win?.show())
+  win.once('ready-to-show', () => { if (process.env.WB_NO_SHOW !== '1') win?.show() })
   // 界面里不允许打开新窗口或跳转到外部页面；外部链接交给系统浏览器
   win.webContents.setWindowOpenHandler(({ url }) => {
     if (/^https?:\/\//.test(url)) void shell.openExternal(url)
@@ -333,24 +321,78 @@ function registerIpc(): void {
   handle('files:rename', (ws: string, from: string, to: string) => bridge.renamePath(str(ws), str(from), str(to)))
   handle('files:delete', (ws: string, rel: string) => bridge.deletePath(str(ws), str(rel)))
   handle('files:reveal', (ws: string, rel: string) => shell.showItemInFolder(bridge.resolveUserPath(str(ws), str(rel, '.'))))
+  const localOpenDeps = {
+    openPath: async (absPath: string): Promise<string> => {
+      const stubLog = process.env.WB_LOCAL_OPEN_LOG
+      if (stubLog) {
+        await fsp.appendFile(stubLog, JSON.stringify({ action: 'openPath', path: absPath, ts: Date.now() }) + '\n', 'utf8')
+        return ''
+      }
+      return shell.openPath(absPath)
+    },
+    showItemInFolder: async (absPath: string): Promise<void> => {
+      const stubLog = process.env.WB_LOCAL_OPEN_LOG
+      if (stubLog) {
+        await fsp.appendFile(stubLog, JSON.stringify({ action: 'showItemInFolder', path: absPath, ts: Date.now() }) + '\n', 'utf8')
+        return
+      }
+      shell.showItemInFolder(absPath)
+    }
+  }
+  handle('files:checkRel', (wsId: string, relPaths: unknown) => {
+    const id = str(wsId)
+    const ws = id ? bridge.getState().workspaces.find((w) => w.id === id) : undefined
+    const root = ws && ws.kind !== 'machine' ? ws.root : undefined
+    const list = Array.isArray(relPaths) ? relPaths.filter((x): x is string => typeof x === 'string') : []
+    return checkWorkspaceRelativePaths(root, list)
+  })
+  handle('files:openLocal', (rawPath: string, wsId?: string) => {
+    const id = typeof wsId === 'string' && wsId ? wsId : undefined
+    if (id) {
+      const ws = bridge.getState().workspaces.find((w) => w.id === id)
+      if (!ws || ws.kind === 'machine') {
+        return { status: 'rejected' as const, reason: 'invalid' as const, message: '当前频道没有对应的项目根目录。' }
+      }
+      return openLocalFile(str(rawPath), localOpenDeps, { workspaceRoot: ws.root })
+    }
+    return openLocalFile(str(rawPath), localOpenDeps)
+  })
 
   // 「整台电脑」只认严格的 true，其他值一律当作不开
-  handle('agent:create', (name: string, roleId?: string, machineAccess?: boolean) =>
-    bridge.createAgent(String(name), typeof roleId === 'string' && roleId ? roleId : undefined, machineAccess === true)
-  )
-  handle('agent:update', (id: string, patch: Partial<Pick<Agent, 'name' | 'color' | 'roleId' | 'machineAccess'>>) => {
+  // extra（默认项目、值守开关、预设值守群）只收认识的字段；不给就是原有语义（不写默认项目）
+  // joinWorkspace（T-49）：团队页新建表单里点了「创建并加入〈项目〉」才会带；这条通道只有本机界面走得到，
+  // 能不能加、加的是不是默认项目，bridge 那头按真实的项目重新查
+  handle('agent:create', (name: string, roleId?: string, machineAccess?: boolean, extra?: AgentCreateExtra) => {
+    const src = extra && typeof extra === 'object' ? extra : undefined
+    const e: AgentCreateExtra = {}
+    if (src && typeof src.defaultWorkspace === 'string' && src.defaultWorkspace.trim()) e.defaultWorkspace = src.defaultWorkspace
+    if (src && src.duty === true) e.duty = true
+    if (src && typeof src.dutyChannel === 'string' && src.dutyChannel.trim()) e.dutyChannel = src.dutyChannel
+    if (src && typeof src.joinWorkspace === 'string' && src.joinWorkspace.trim()) e.joinWorkspace = src.joinWorkspace.trim()
+    return bridge.createAgent(String(name), typeof roleId === 'string' && roleId ? roleId : undefined, machineAccess === true, src ? e : undefined)
+  })
+  handle('agent:update', (id: string, patch: AgentPatch) => {
     const src = patch && typeof patch === 'object' ? patch : {}
     // 只收认识的字段，免得界面多传的东西写进配置
-    const p: Partial<Pick<Agent, 'name' | 'color' | 'roleId' | 'machineAccess'>> = {}
+    const p: AgentPatch = {}
     if (typeof src.name === 'string') p.name = src.name
     if (typeof src.color === 'string') p.color = src.color
     if (typeof src.roleId === 'string') p.roleId = src.roleId
     if ('machineAccess' in src) p.machineAccess = src.machineAccess === true
+    if ('lite' in src && src.lite !== undefined) p.lite = src.lite === false ? false : src.lite === true ? true : 'chat'
+    if ('toolMode' in src && src.toolMode !== undefined) p.toolMode = src.toolMode === 'lazy' ? 'lazy' : ''
+    if ('client' in src && src.client !== undefined) p.client = src.client === 'gemini-web' || src.client === 'arena' ? src.client : ''
+    // 默认项目、预设值守群：空字符串是「去掉」；值守开关只认严格的 true
+    if (typeof src.defaultWorkspace === 'string') p.defaultWorkspace = src.defaultWorkspace
+    if ('duty' in src) p.duty = src.duty === true
+    if (typeof src.dutyChannel === 'string') p.dutyChannel = src.dutyChannel
     return bridge.updateAgent(String(id), p)
   })
   // ===== 工作台文件读写结束 =====
   handle('agent:rotate', (id: string) => bridge.rotateToken(id))
   handle('agent:sessions', (id: string) => bridge.listAgentSessions(String(id)))
+  handle('agent:instructionsPreview', (id: string) => bridge.instructionsPreview(String(id)))
+  handle('agent:dutyChannels', (id?: string) => bridge.dutyChannels(typeof id === 'string' && id ? id : undefined))
   handle('agent:disconnect', (id: string, sessionId?: string) => bridge.disconnectAgent(String(id), typeof sessionId === 'string' && sessionId ? sessionId : undefined))
   handle('agent:remove', (id: string) => bridge.removeAgent(id))
   handle('agent:connection', (id: string) => bridge.connectionInfo(id))
@@ -439,13 +481,33 @@ function registerIpc(): void {
   })
   handle('chat:markRead', (channel: string, seq: number) => bridge.markChatRead(optStr(channel), Number(seq) || 0))
   handle('chat:channels', () => bridge.listChatChannels())
+  handle('chat:getSummary', (channel: string, preview?: boolean | 'edit', opts?: GroupCompactionOptions) =>
+    // 旧界面只传 preview=true 时保持本地草稿，只有显式选模型才允许发起付费请求。
+    preview === true ? bridge.previewChatCompaction(str(channel), { ...opts, mode: opts?.mode ?? 'rules' })
+      : bridge.getGroupSummary(str(channel), preview === 'edit' ? 'edit' : false))
+  handle('chat:publishSummary', (input: import('../core/types').GroupSummaryInput) => bridge.publishGroupSummary(input))
   // 子代理名单：数组（只留字符串）是选中的，null 是不挑；别的值（没传）是不动
   const subList = (v: unknown): string[] | null | undefined => (Array.isArray(v) ? v.filter((x): x is string => typeof x === 'string') : v === null ? null : undefined)
   handle('chat:setLead', (channel: string, leadId: string | null, subIds?: unknown) => bridge.setChatLead(optStr(channel), optStr(leadId), subList(subIds)))
   handle('chat:setSubs', (channel: string, subIds: unknown) => bridge.setChatSubs(optStr(channel), subList(subIds) ?? null))
   handle('chat:setParticipants', (channel: string, ids: unknown) => bridge.setChatParticipants(optStr(channel), subList(ids) ?? null))
   // 会话：新开、改名、归档 / 恢复、删除（主群聊和大厅是清空）
-  handle('chat:newThread', (workspaceId: string, title?: string) => bridge.createChatThread(str(workspaceId), optStr(title)))
+  handle('chat:newThread', (workspaceId: string, opts?: unknown) => {
+    if (typeof opts === 'string' || opts === undefined || opts === null) {
+      return bridge.createChatThread(str(workspaceId), optStr(opts))
+    }
+    if (typeof opts !== 'object' || Array.isArray(opts)) throw new Error('建群参数格式不对')
+    const o = opts as Record<string, unknown>
+    if (o.participants !== undefined && (!Array.isArray(o.participants) || o.participants.some((x) => typeof x !== 'string'))) {
+      throw new Error('参与名单格式不对')
+    }
+    return bridge.createChatThread(str(workspaceId), {
+      title: optStr(o.title),
+      ...(o.participants !== undefined ? { participants: o.participants as string[] } : {}),
+      firstMessage: optStr(o.firstMessage),
+      archiveChannel: optStr(o.archiveChannel)
+    })
+  })
   handle('chat:renameThread', (channel: string, title: string) => bridge.renameChatThread(str(channel), str(title)))
   handle('chat:archiveThread', (channel: string, archived: boolean) => bridge.archiveChatThread(str(channel), archived === true))
   handle('chat:deleteChannel', (channel: string) => bridge.deleteChatChannel(str(channel)))
@@ -666,6 +728,10 @@ function registerIpc(): void {
   handle('llm:removeProvider', (id: string) => llmSvc.removeProvider(llmStr(id)))
   handle('llm:fetchModels', (id: string) => llmSvc.fetchProviderModels(llmStr(id)))
   handle('llm:testProvider', (id: string, model: string) => llmSvc.testProvider(llmStr(id), llmStr(model)))
+  handle('llm:detectAcp', () => {
+    const d = detectAcpAgents()
+    return { claude: d.claude ?? null, codex: d.codex ?? null, antigravity: d.antigravity ?? null }
+  })
   handle('llm:listAgentModels', () => llmSvc.listAgentModels())
   handle('llm:getAgentModel', (agentId: string) => llmSvc.getAgentModel(llmStr(agentId)))
   handle('llm:setAgentModel', (agentId: string, model: AgentModel | null) => llmSvc.setAgentModel(llmStr(agentId), model))
@@ -673,6 +739,13 @@ function registerIpc(): void {
   handle('llm:sendChat', (agentId: string, text: string) => llmSvc.sendChat(llmStr(agentId), llmStr(text)))
   handle('llm:stopChat', (agentId: string) => llmSvc.stopChat(llmStr(agentId)))
   handle('llm:clearChat', (agentId: string) => llmSvc.clearChat(llmStr(agentId)))
+  handle('llm:getSummary', (agentId: string) => llm?.getSummary(llmStr(agentId)) ?? null)
+  handle('llm:getCompactionModel', () => llmSvc.getCompactionModel())
+  handle('llm:setCompactionModel', (model: CompactionModelRef | null) => llmSvc.setCompactionModel(model))
+  handle('llm:getCompactionSettings', () => llmSvc.getCompactionSettings())
+  handle('llm:setCompactionSettings', (patch: Partial<CompactionSettings>) => llmSvc.setCompactionSettings(patch))
+  handle('llm:getArchived', (agentId: string, limit?: number) => llm?.getArchivedMessages(llmStr(agentId), optNum(limit)) ?? [])
+  handle('llm:compact', (agentId: string) => llm ? llm.compactChat(llmStr(agentId)) : { compacted: false, reason: 'unavailable', summary: null, keptCount: 0, archivedCount: 0 })
 
   handle('clipboard:write', (text: string) => clipboard.writeText(String(text)))
   // 右栏网页标签：清掉登录状态和缓存
@@ -691,6 +764,9 @@ function registerIpc(): void {
       if (LOCAL_ONLY.has(channel)) throw new Error('REMOTE_UNAVAILABLE：这个操作要在电脑上弹出窗口，只能在电脑上的工作台里做')
       // 改访问方式会马上换链接，把远端自己踢掉；而且「让局域网也能进」这种事该由坐在电脑前的人决定
       if (channel === 'remote:options') throw new Error('REMOTE_UNAVAILABLE：远端查看的访问方式只能在电脑上的工作台里改')
+      // 通道能用、但这一次带的参数只能在本机做（「创建并加入〈项目〉」）：在这里拦，不靠界面藏按钮
+      const refusal = remoteCallRefusal(channel, args)
+      if (refusal) throw new Error(refusal)
       const fn = invokers.get(channel)
       if (!fn) throw new Error(`No handler registered for '${channel}'`)
       return fn(...args)
@@ -841,6 +917,8 @@ async function main(): Promise<void> {
   // WB_DATA_DIR 用于便携模式和测试，不设时放在系统应用数据目录
   bridge = new Bridge({
     dataDir: process.env.WB_DATA_DIR || path.join(app.getPath('userData'), 'bridge'),
+    compactionSettings: () => llm?.getCompactionSettings() ?? DEFAULT_COMPACTION_SETTINGS,
+    summarizer: async (input) => llm?.summarizeForCompaction(input) ?? null,
     // 「整台电脑」相对路径的起点，默认用户主目录。实测脚本设成临时目录，免得把测试技能写进真实的主目录
     ...(process.env.WB_MACHINE_ROOT ? { machineRoot: process.env.WB_MACHINE_ROOT } : {}),
     // AI 的 kill_process 不能结束工作台自己的渲染 / GPU / 网络进程，以及用户在底部开的终端
@@ -916,7 +994,8 @@ function maybeNotifyChat(msg: GroupMessage): void {
 /**
  * 有事等用户时的系统通知（T-19）：AI 提问题、交活等验收、做完交付、手上有活却可能卡住。
  * 同一件事只弹一次；用户正看着工作台时不弹（也不补弹）；设置里能关。
- * 点开跳到画布，id 是「工作区 id:卡片 id」，画布照它切项目、定位那张卡片。
+ * 点开跳到画布，id 是「事情所在的项目 id:AI 的 id」（attentionNavId）。卡片在 AI 归属的项目框里，不一定是事情所在的项目：
+ * App.tsx 的 onNavigateRequest 把这个 id 原样放进导航，画布页按 AI 的 id 找它现在真正的那张卡，找不到会说原因。
  * 状态变化很密，3 秒内只算一次
  */
 const attentionTracker = new AttentionTracker()
@@ -947,7 +1026,7 @@ function maybeNotifyAttention(): void {
   n.on('click', () => {
     attentionNotices.delete(n)
     focusWindow()
-    send('app:navigate', { section: 'canvas', id: `${msg.target.workspaceId}:${msg.target.cardId}` })
+    send('app:navigate', { section: 'canvas', id: attentionNavId(msg.target) })
   })
   n.on('close', () => attentionNotices.delete(n))
   n.show()

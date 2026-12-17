@@ -11,13 +11,24 @@ export interface Box {
   height: number
 }
 
-/** 说明放哪：默认在按钮正下方居中；下面放不下就放上面；左右不出窗口 */
-export function placeTip(anchor: Box, tip: { width: number; height: number }, view: { width: number; height: number }, gap = 6, margin = 6): { left: number; top: number; above: boolean } {
+/**
+ * 说明放哪：默认在按钮正下方居中；下面放不下就放上面；左右不出窗口。
+ * prefer = 'above'：先放上面，上面放不下才放下面（标题旁的小说明键用：它讲的那个控件就在标题下面，不能盖住）
+ */
+export function placeTip(
+  anchor: Box,
+  tip: { width: number; height: number },
+  view: { width: number; height: number },
+  gap = 6,
+  margin = 6,
+  prefer: 'below' | 'above' = 'below'
+): { left: number; top: number; above: boolean } {
   const maxLeft = Math.max(margin, view.width - tip.width - margin)
   const left = Math.min(Math.max(margin, anchor.left + anchor.width / 2 - tip.width / 2), maxLeft)
   const below = anchor.top + anchor.height + gap
   const aboveTop = anchor.top - gap - tip.height
-  const above = below + tip.height + margin > view.height && aboveTop >= margin
+  const fitsAbove = aboveTop >= margin
+  const above = prefer === 'above' ? fitsAbove : below + tip.height + margin > view.height && fitsAbove
   return { left: Math.round(left), top: Math.round(above ? aboveTop : below), above }
 }
 

@@ -1,16 +1,7 @@
 {
   "name": "workspace-bridge",
   "version": "0.1.0",
-  "description": "通过 MCP 把本机工作区暴露给 AI，支持多 AI 协作、画布、技能库与操作可视化",
-  "license": "MIT",
-  "repository": {
-    "type": "git",
-    "url": "https://github.com/HEYD66/workspace-bridge.git"
-  },
-  "homepage": "https://github.com/HEYD66/workspace-bridge#readme",
-  "bugs": {
-    "url": "https://github.com/HEYD66/workspace-bridge/issues"
-  },
+  "description": "通过 MCP 把本机工作区暴露给 AI，支持多 AI 协作、技能库与操作可视化",
   "private": true,
   "type": "module",
   "main": "out/main/index.js",
@@ -20,6 +11,7 @@
     "start": "electron-vite preview",
     "typecheck": "tsc --noEmit -p tsconfig.json",
     "test": "vitest run",
+    "check": "npm run typecheck && node clients/web-ai/build-doc.mjs --check && npm test",
     "headless": "tsx src/core/headless.ts"
   },
   "dependencies": {

@@ -80,3 +80,20 @@ export function attentionMessage(fresh: AttentionNotice[]): { title: string; bod
   if (fresh.length === 1) return { title: first.title, body: first.body, target: first }
   return { title: `${fresh.length} 件事等你`, body: fresh.slice(0, 4).map((n) => n.title).join('；') + (fresh.length > 4 ? '…' : ''), target: first }
 }
+
+/**
+ * 点通知时主进程发给界面的画布目标：「事情所在的项目 id:AI 的 id」。
+ * 注意项目 id 说的是事情出在哪个项目，不是卡片在哪个框：画布上每个 AI 只有一张卡，在它归属的那个项目框里，
+ * 界面要按 AI 的 id 去找它现在真正的那张卡（src/renderer/src/lib/canvasTarget.ts）
+ */
+export function attentionNavId(target: Pick<AttentionNotice, 'workspaceId' | 'cardId'>): string {
+  return `${target.workspaceId}:${target.cardId}`
+}
+
+/** attentionNavId 的反过来；不是这个格式返回 undefined */
+export function parseAttentionNavId(id: string | undefined): { workspaceId: string; agentId: string } | undefined {
+  if (!id) return undefined
+  const at = id.indexOf(':')
+  if (at <= 0 || at === id.length - 1) return undefined
+  return { workspaceId: id.slice(0, at), agentId: id.slice(at + 1) }
+}

@@ -20,10 +20,10 @@ const freePort = () => new Promise((resolve, reject) => { const s = net.createSe
 let pass = 0, fail = 0
 const check = (name, ok, detail) => { ok ? pass++ : fail++; console.log(`${ok ? 'PASS' : 'FAIL'}  ${name}${ok ? '' : '\n      ' + String(typeof detail === 'string' ? detail : JSON.stringify(detail)).slice(0, 900)}`) }
 
-async function cdp(port, tries = 80) {
+async function cdp(port, tries = 80, type = 'page') {
   for (let i = 0; i < tries; i++) {
     try {
-      const page = (await (await fetch(`http://127.0.0.1:${port}/json`)).json()).find((t) => t.type === 'page')
+      const page = (await (await fetch(`http://127.0.0.1:${port}/json`)).json()).find((t) => t.type === type)
       if (page) {
         const sock = new WebSocket(page.webSocketDebuggerUrl)
         await new Promise((r) => sock.addEventListener('open', r, { once: true }))
@@ -61,12 +61,12 @@ async function connect(token, port) {
 
 
 async function main() {
-  const PORT = await freePort(), CDP = await freePort()
+  const PORT = await freePort(), CDP = await freePort(), INSPECT = await freePort()
   const WA = 'w_aaaa0001', WB = 'w_bbbb0002'
   fs.writeFileSync(path.join(data, 'config.json'), JSON.stringify({ workspaces: [{ id: WA, name: 'alpha-proj', root: wsA }, { id: WB, name: 'beta-proj', root: wsB }], activeWorkspaceId: WB, host: '127.0.0.1', port: PORT, roles: [],
     agents: [{ id: 'a-1', name: 'Alice', color: '#60a5fa', token: TOKENS.a, createdAt: Date.now() }, { id: 'a-2', name: 'Bob', color: '#f472b6', token: TOKENS.b, createdAt: Date.now() }, { id: 'a-3', name: 'Carol', color: '#34d399', token: 'wb_vcv_cccccccccccccccccccccc', createdAt: Date.now() }] }))
   const { ELECTRON_RUN_AS_NODE: _d, ...env } = process.env
-  const app = spawn(electronPath, [path.join(OUT, 'main', 'index.js'), `--remote-debugging-port=${CDP}`, `--user-data-dir=${ud}`], { cwd: process.cwd(), env: { ...env, WB_DATA_DIR: data, WB_USER_SKILLS_DIR: path.join(base, 'skills'), WB_MACHINE_ROOT: home, ELECTRON_RENDERER_URL: '' }, stdio: 'ignore' })
+  const app = spawn(electronPath, [`--inspect=${INSPECT}`, path.join(OUT, 'main', 'index.js'), `--remote-debugging-port=${CDP}`, `--user-data-dir=${ud}`, '--disable-features=CalculateNativeWinOcclusion', '--disable-backgrounding-occluded-windows', '--disable-renderer-backgrounding'], { cwd: process.cwd(), env: { ...env, WB_DATA_DIR: data, WB_USER_SKILLS_DIR: path.join(base, 'skills'), WB_MACHINE_ROOT: home, ELECTRON_RENDERER_URL: '' }, stdio: 'ignore' })
   appPid = app.pid
   let up = false
   for (let i = 0; i < 120 && !up; i++) { try { up = (await fetch(`http://127.0.0.1:${PORT}/health`)).ok } catch { await sleep(250) } }
@@ -270,7 +270,7 @@ async function main() {
   check('6 the minimap draws the frames and cards; with 离线 hidden Carol and her frame are not drawn but the corner still counts her', map6 >= 7 && !hid6.cards.includes(CAROL) && hid6.cards.includes(BOB) && !hid6.frames.includes('lobby') && String(hid6.totals).includes('离线 1') && (await cards()).includes(CAROL), [map6, hid6])
   await desk.ev(`window.bridge.setGroupChatLead('ws:${WA}', 'a-1', ['a-2'])`)
   const team6 = await waitFor(async () => { const f = await desk.ev(`(() => { const f = document.querySelector('[data-cv-frame="${WA}"]'); return f ? { kind: f.dataset.kind, head: f.querySelector('[data-cv-frame-head]').textContent.replace(/\\s+/g, ' ').trim(), crown: !!document.querySelector('${card(ALICE)} [title="这个项目的主脑"]') } : null })()`); return f?.kind === 'team' ? f : null })
-  check('6 when the project chat has a lead, the frame says 分工明确 and the lead card wears a crown', !!team6 && team6.head.includes('分工明确') && team6.crown === true, team6)
+  check('6 when the project chat has a lead, the frame says 代理模式 and the lead card wears a crown', !!team6 && team6.head.includes('代理模式') && team6.crown === true, team6)
   await tool('fit'); await sleep(600)
   await shot('canvas-team.png')
 
@@ -767,6 +767,118 @@ async function main() {
   check('12 a task waiting in review can be accepted right in the card panel', rev14c === true && !!done14, [rev14c, done14?.status])
   await calm()
   await shot('canvas-menu.png')
+
+  // ---------- 13. undo and Delete, two AIs on one file, a jump from a desktop notification ----------
+  const undoTitle = () => desk.ev(`document.querySelector('[data-cv-tool=undo]')?.getAttribute('title') ?? null`)
+  const toastText = () => text('[data-cv-toast]')
+  // a note: click it (it gets an outline), Delete removes it, Ctrl+Z brings the same note back
+  const notes15a = await noteIds()
+  await tool('note'); await sleep(500)
+  const note15 = (await noteIds()).find((id) => !notes15a.includes(id))
+  await desk.ev(`document.activeElement?.blur?.()`)
+  await calm(); await sleep(1300)
+  await tool('fit'); await sleep(800)
+  const n15 = await box(wsel(note15))
+  await click(n15.cx, n15.cy); await sleep(250)
+  const picked15 = await desk.ev(`document.querySelector(${J(wsel(note15))})?.hasAttribute('data-picked') ?? null`)
+  await key('Delete'); await sleep(200)
+  const gone15 = await waitFor(async () => !(await noteIds()).includes(note15), 20, 150)
+  const said15 = await toastText()
+  const title15 = await waitFor(async () => { const t = await undoTitle(); return t && t.includes('便签') ? t : null }, 20, 150)
+  await key('z', 2)
+  const back15 = await waitFor(async () => (await noteIds()).includes(note15), 30, 150)
+  const said15b = await waitFor(async () => { const t = await toastText(); return t && t.includes('撤销了') ? t : null }, 20, 150)
+  check('13 Delete removes the note you clicked and says how to get it back; Ctrl+Z brings the same note back and says what it undid', !!note15 && picked15 === true && gone15 === true && String(said15).includes('Ctrl+Z') && !!title15 && back15 === true && !!said15b, [note15, picked15, gone15, said15, title15, back15, said15b])
+  // a selected AI card: Delete puts it away (the AI itself is untouched), Ctrl+Z puts it back
+  await sleep(1200)
+  const c15 = await desk.ev(`(() => { const e = [...document.querySelectorAll('[data-cv-card]')].find((x) => x.textContent.includes('Carol')); if (!e) return null; const r = e.getBoundingClientRect(); return { key: e.dataset.cvCard, cx: r.left + r.width / 2, cy: r.top + 14 } })()`)
+  await click(c15.cx, c15.cy); await sleep(300)
+  await desk.ev(`document.querySelector('[data-canvas]').focus({ preventScroll: true })`)
+  await key('Delete')
+  const away15 = await waitFor(async () => !(await cards()).includes(c15.key), 20, 150)
+  const agents15 = await desk.ev(`window.bridge.getState().then((s) => s.agents.map((a) => a.name).sort().join(','))`)
+  await key('z', 2)
+  const here15 = await waitFor(async () => (await cards()).includes(c15.key), 30, 150)
+  check('13 Delete on a selected AI card only puts the card away (the AI still exists); Ctrl+Z puts it back', away15 === true && String(agents15).includes('Carol') && here15 === true, [c15, away15, agents15, here15])
+  // focus on a button in a floating layer (toolbar, card panel): Delete / Backspace there must not put the selected card away
+  await sleep(1200)
+  const c15b = await desk.ev(`(() => { const e = [...document.querySelectorAll('[data-cv-card]')].find((x) => x.textContent.includes('Carol')); if (!e) return null; const r = e.getBoundingClientRect(); return { key: e.dataset.cvCard, cx: r.left + r.width / 2, cy: r.top + 14 } })()`)
+  await click(c15b.cx, c15b.cy); await sleep(300)
+  const layer15 = []
+  for (const sel of ['[data-cv-tools] [data-cv-tool=fit]', '[data-cv-inspector] button']) {
+    const focused = await desk.ev(`(() => { const b = document.querySelector(${J(sel)}); if (!b) return false; b.focus({ preventScroll: true }); return document.activeElement === b })()`)
+    await key('Delete'); await key('Backspace'); await sleep(400)
+    layer15.push({ sel, focused, still: (await cards()).includes(c15b.key), selected: await desk.ev(`[...document.querySelectorAll('[data-cv-card][data-selected]')].map((e) => e.dataset.cvCard)`) })
+  }
+  check('13 Delete and Backspace pressed with the focus on a toolbar or card-panel button leave the selected card where it is', layer15.length === 2 && layer15.every((x) => x.focused === true && x.still === true && J(x.selected) === J([c15b.key])), layer15)
+  // the project drop-down in the small-window form is a SELECT: Backspace / Delete / Ctrl+Z typed there belong to it, not to the canvas
+  await tool('widget'); await sleep(300)
+  const undo15s = await undoTitle()
+  const notes15s = (await noteIds()).length
+  const focus15s = await desk.ev(`(() => { const s = document.querySelector('[data-cv-add-widget] select'); if (!s) return null; s.focus({ preventScroll: true }); return document.activeElement === s ? s.tagName : false })()`)
+  await key('Backspace'); await key('Delete'); await key('z', 2); await sleep(500)
+  const after15s = { still: (await cards()).includes(c15b.key), selected: await desk.ev(`[...document.querySelectorAll('[data-cv-card][data-selected]')].map((e) => e.dataset.cvCard)`), undo: await undoTitle(), notes: (await noteIds()).length }
+  await desk.ev(`(() => { const b = document.querySelector('[data-cv-tool=widget]'); if (document.querySelector('[data-cv-add-widget]') && b) b.click(); return 1 })()`)
+  check('13 Backspace, Delete and Ctrl+Z typed in the project drop-down of the small-window form do nothing to the canvas: the selected card stays, nothing is undone', focus15s === 'SELECT' && after15s.still === true && J(after15s.selected) === J([c15b.key]) && !!undo15s && after15s.undo === undo15s && after15s.notes === notes15s, [focus15s, undo15s, after15s])
+  // typing in a box is not hijacked: Ctrl+Z and Delete inside the search box leave the canvas alone
+  const notes15c = (await noteIds()).length
+  await desk.ev(`document.querySelector('[data-cv-search]').focus()`)
+  await key('Delete'); await key('z', 2); await sleep(400)
+  const notes15d = (await noteIds()).length
+  await calm()
+  check('13 Delete and Ctrl+Z typed inside a text box do nothing to the canvas', notes15c === notes15d && (await cards()).includes(c15.key), [notes15c, notes15d])
+
+  // two AIs change the same file: a red line between their cards, labelled with the file name
+  const B2 = await connect(TOKENS.b, PORT)
+  const w15a = await A.call('write_file', { workspace: WA, path: 'clash.txt', content: 'from alice\n' })
+  const w15b = await B2.call('write_file', { workspace: WA, path: 'clash.txt', content: 'from bob\n', overwrite: true })
+  const clash15 = await waitFor(() => desk.ev(`(() => { const b = document.querySelector('[data-cv-clash]'); return b ? { text: b.textContent.replace(/\\s+/g, ' ').trim(), title: b.getAttribute('title'), lines: document.querySelectorAll('[data-cv-clash-line]').length } : null })()`), 40, 250)
+  await tool('fit'); await sleep(800)
+  await shot('canvas-clash.png')
+  await desk.ev(`document.querySelector('[data-cv-clash]')?.click()`); await sleep(500)
+  const sel15 = await desk.ev(`[...document.querySelectorAll('[data-cv-card][data-selected]')].map((e) => e.dataset.cvCard).sort()`)
+  check('13 two AIs changing the same file get a red line between their cards with the file name; a click on the label selects both', !!clash15 && clash15.text.includes('clash.txt') && clash15.lines === 1 && String(clash15.title).includes('Alice') && String(clash15.title).includes('Bob') && J(sel15) === J([ALICE, BOB].sort()), [w15a.isError ? w15a.raw : 'ok', w15b.isError ? w15b.raw : 'ok', clash15, sel15])
+  await B2.close().catch(() => undefined)
+  await calm()
+
+  // a click on a desktop notification: the main process asks the window to go to "project:AI"; the canvas opens on that card
+  const mainProc = await cdp(INSPECT, 20, 'node')
+  const sendNav = (id) => mainProc.send('Runtime.evaluate', { expression: `(() => { const { BrowserWindow } = (typeof require === 'function' ? require : process.mainModule.require)('electron'); const w = BrowserWindow.getAllWindows()[0]; w.webContents.send('app:navigate', { section: 'canvas', id: ${J(id)} }); return 'sent' })()`, includeCommandLineAPI: true, returnByValue: true })
+  await clickRail('任务'); await sleep(600)
+  const away16 = await section()
+  const sent16 = mainProc ? await sendNav(`${WB}:a-3`) : null
+  const at16 = await waitFor(async () => ((await section()) === 'canvas' ? true : null), 20, 150)
+  const jump16 = await waitFor(() => desk.ev(`(() => { const sel = [...document.querySelectorAll('[data-cv-card][data-selected]')]; if (sel.length !== 1 || !sel[0].textContent.includes('Carol')) return null; const r = sel[0].getBoundingClientRect(); const h = document.querySelector('[data-canvas]').getBoundingClientRect(); return { panel: !!document.querySelector('[data-cv-inspector]'), inView: r.left >= h.left && r.right <= h.right && r.top >= h.top && r.bottom <= h.bottom } })()`), 30, 200)
+  // the same notification again later: it jumps again (the target is used once, not remembered)
+  await calm(); await sleep(200)
+  const cleared16 = await desk.ev(`document.querySelectorAll('[data-cv-card][data-selected]').length`)
+  if (mainProc) await sendNav(`${WA}:a-1`)
+  const jump16b = await waitFor(() => desk.ev(`(() => { const sel = [...document.querySelectorAll('[data-cv-card][data-selected]')]; return sel.length === 1 && sel[0].textContent.includes('Alice') ? true : null })()`), 30, 200)
+  check('13 a click on a desktop notification opens the canvas on that AI: its card is selected, in view, with its panel open; the next notification jumps again', away16 === 'tasks' && JSON.stringify(sent16).includes('sent') && at16 === true && !!jump16 && jump16.panel === true && jump16.inView === true && cleared16 === 0 && jump16b === true, [away16, sent16, at16, jump16, cleared16, jump16b])
+  // the event is in one project, the card of that AI is in the frame of another: the canvas still lands on that AI
+  await calm(); await sleep(200)
+  const carol17 = (await cards()).find((k) => k.startsWith('a-3@'))
+  if (mainProc) await sendNav(`${WA}:a-3`)
+  const cross17 = await waitFor(() => desk.ev(`(() => { const sel = [...document.querySelectorAll('[data-cv-card][data-selected]')]; return sel.length === 1 && sel[0].textContent.includes('Carol') ? { key: sel[0].dataset.cvCard, panel: !!document.querySelector('[data-cv-inspector]') } : null })()`), 30, 200)
+  check('13 a notification about something in project A for an AI whose card sits in the frame of project B lands on that card (found by the AI, not by "AI@project of the event")', carol17 === `a-3@${WB}` && cross17?.key === carol17 && cross17.panel === true, [carol17, cross17])
+  // the card the notification points at is not drawn: say why in the notice, select nobody (not even the card that was selected before)
+  await desk.ev(`document.querySelector('[data-cv-inspector] [data-cv-archive]')?.click()`)
+  const away17 = await waitFor(async () => ((await cards()).some((k) => k.startsWith('a-3@')) ? null : true), 30, 150)
+  if (mainProc) await sendNav(`${WA}:a-1`)
+  const alice17 = await waitFor(() => desk.ev(`(() => { const sel = [...document.querySelectorAll('[data-cv-card][data-selected]')]; return sel.length === 1 && sel[0].textContent.includes('Alice') ? true : null })()`), 30, 200)
+  await clickRail('任务'); await sleep(600)
+  if (mainProc) await sendNav(`${WB}:a-3`)
+  const at17 = await waitFor(async () => ((await section()) === 'canvas' ? true : null), 20, 150)
+  const said17 = await waitFor(async () => { const t = await toastText(); return t && t.includes('收纳') ? t : null }, 20, 150)
+  const sel17 = await desk.ev(`document.querySelectorAll('[data-cv-card][data-selected]').length`)
+  if (mainProc) await sendNav(`${WA}:a-nobody`)
+  const said17b = await waitFor(async () => { const t = await toastText(); return t && t.includes('不在成员里') ? t : null }, 20, 150)
+  const dialog17 = await desk.ev(`!!document.querySelector('[role=dialog], [role=alertdialog]')`)
+  await calm()
+  await key('z', 2)
+  const back17 = await waitFor(async () => ((await cards()).includes(carol17) ? true : null), 30, 150)
+  check('13 a notification about an AI whose card is put away opens the canvas, says in the notice that the card is put away and selects nobody (the card selected before is dropped); for an AI that is no longer a member it says so; no dialog; Ctrl+Z takes the card back out', away17 === true && alice17 === true && at17 === true && !!said17 && String(said17).includes('Carol') && sel17 === 0 && !!said17b && dialog17 === false && back17 === true, [away17, alice17, at17, said17, sel17, said17b, dialog17, back17])
+  await calm()
 
   const errors = await desk.ev(`document.body.innerText.includes('出错了') || document.body.innerText.includes('Something went wrong')`)
   check('6 no error screen anywhere along the way', errors === false, errors)

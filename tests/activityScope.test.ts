@@ -29,7 +29,7 @@ describe('channelAgents', () => {
     expect(ids(channelAgents(stateOf([ch('ws:w1', { partIds: ['c', 'a'] })]), 'ws:w1'))).toEqual(['a', 'c'])
   })
 
-  it('分工明确：主脑加子代理；没挑子代理是全部', () => {
+  it('代理模式：主脑加子代理；没挑子代理是全部', () => {
     expect(ids(channelAgents(stateOf([ch('ws:w1', { leadId: 'b', subIds: ['c'] })]), 'ws:w1'))).toEqual(['b', 'c'])
     expect(ids(channelAgents(stateOf([ch('ws:w1', { leadId: 'b' })]), 'ws:w1'))).toEqual(['a', 'b', 'c'])
   })

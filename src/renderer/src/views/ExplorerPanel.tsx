@@ -5,6 +5,7 @@
 import {
   ChevronRight,
   ChevronsDownUp,
+  Ellipsis,
   FilePlus,
   FolderPlus,
   RefreshCw
@@ -54,10 +55,20 @@ interface Editing {
   value: string
 }
 
-export function ExplorerPanel({ state, events }: { state: BridgeState | null; events: ActivityEvent[] }) {
+let explorerMemo: { children: Record<string, DirEntry[]>; expanded: string[] } = { children: {}, expanded: [] }
+
+export function ExplorerPanel({
+  state,
+  events,
+  onOpenFile
+}: {
+  state: BridgeState | null
+  events: ActivityEvent[]
+  onOpenFile?: () => void
+}) {
   const { active } = useEditor()
-  const [children, setChildren] = useState<Record<string, DirEntry[]>>({})
-  const [expanded, setExpanded] = useState<Set<string>>(new Set())
+  const [children, setChildren] = useState<Record<string, DirEntry[]>>(() => explorerMemo.children)
+  const [expanded, setExpanded] = useState<Set<string>>(() => new Set(explorerMemo.expanded))
   const ctx = useContextMenu()
   const [editing, setEditing] = useState<Editing | null>(null)
   const [confirmDel, setConfirmDel] = useState<{ wsId: string; path: string } | null>(null)
@@ -66,6 +77,9 @@ export function ExplorerPanel({ state, events }: { state: BridgeState | null; ev
   expandedRef.current = expanded
   const childrenRef = useRef(children)
   childrenRef.current = children
+  useEffect(() => {
+    explorerMemo = { children, expanded: [...expanded] }
+  }, [children, expanded])
 
   // 文件树只显示添加的目录工作区，不显示内置的整台电脑
   const workspaces = useMemo(() => (state?.workspaces ?? []).filter((w) => w.kind !== 'machine'), [state?.workspaces])
@@ -157,6 +171,7 @@ export function ExplorerPanel({ state, events }: { state: BridgeState | null; ev
 
   const openAt = (wsId: string, path: string, preview: boolean): void => {
     openFile({ workspaceId: wsId, path, preview })
+    onOpenFile?.()
   }
 
   /** 新建 / 重命名提交 */
@@ -221,9 +236,7 @@ export function ExplorerPanel({ state, events }: { state: BridgeState | null; ev
   /** 右键菜单（T-13 换成通用组件）：path 是右键点到的路径，点在根上是 '.'；根节点不显示重命名 / 删除 */
   const openMenu = (e: React.MouseEvent, wsId: string, path: string, isDir: boolean, isRoot: boolean): void => {
     const root = workspaces.find((w) => w.id === wsId)?.root
-    ctx.open(
-      e,
-      explorerMenu(
+    const items = explorerMenu(
         { isDir, isRoot },
         {
           newFile: () => startCreate(wsId, path, 'file'),
@@ -239,7 +252,7 @@ export function ExplorerPanel({ state, events }: { state: BridgeState | null; ev
           }
         }
       )
-    )
+    ctx.open(e, window.bridge.isRemote ? items.filter((it) => it === '-' || it.id !== 'reveal') : items)
   }
 
   const renderEntries = (wsId: string, dir: string, depth: number): React.ReactNode => {
@@ -255,6 +268,7 @@ export function ExplorerPanel({ state, events }: { state: BridgeState | null; ev
       return (
         <div key={k}>
           <div
+            data-explorer-row
             className={cx(
               'group flex h-[22px] cursor-pointer items-center gap-1 pr-2 text-[13px] hover:bg-hover',
               isActive && 'bg-accent/15'
@@ -285,6 +299,19 @@ export function ExplorerPanel({ state, events }: { state: BridgeState | null; ev
               </span>
             )}
             {t && <span className={cx('h-1.5 w-1.5 shrink-0 rounded-full', !isDir && e.size !== undefined && 'ml-1')} style={{ background: t.color }} />}
+            <button
+              type="button"
+              data-explorer-more
+              aria-label={`更多操作：${e.name}`}
+              title="更多操作"
+              onClick={(ev) => {
+                ev.stopPropagation()
+                openMenu(ev, wsId, path, isDir, false)
+              }}
+              className="ml-auto hidden h-8 w-8 shrink-0 cursor-pointer items-center justify-center rounded text-faint active:bg-hover"
+            >
+              <Ellipsis size={15} />
+            </button>
           </div>
           {isDir && open && renderEntries(wsId, path, depth + 1)}
         </div>
@@ -370,7 +397,7 @@ export function ExplorerPanel({ state, events }: { state: BridgeState | null; ev
           {err && (
             <div className="mt-1 flex items-start gap-1 text-[11px] leading-relaxed text-bad">
               <span className="min-w-0 break-all">{err}</span>
-              <button className="ml-auto shrink-0 cursor-pointer text-faint hover:text-fg" onClick={() => setErr(undefined)}>
+              <button className="ml-auto inline-flex min-h-[30px] min-w-[36px] shrink-0 cursor-pointer items-center justify-center rounded px-2 text-faint hover:text-fg" onClick={() => setErr(undefined)}>
                 关掉
               </button>
             </div>
@@ -386,6 +413,7 @@ export function ExplorerPanel({ state, events }: { state: BridgeState | null; ev
           return (
             <div key={ws.id}>
               <div
+                data-explorer-root
                 className={cx(
                   'group flex h-[26px] cursor-pointer items-center gap-1 border-b border-line/60 pr-2 text-[12px] hover:bg-hover',
                   state.activeWorkspaceId === ws.id && 'bg-accent/10'
@@ -399,6 +427,19 @@ export function ExplorerPanel({ state, events }: { state: BridgeState | null; ev
                 <FileIcon name={ws.name} isDir open={open} root size={15} />
                 <span className={cx('truncate font-medium', ws.exists ? 'text-fg' : 'text-faint line-through')}>{ws.name}</span>
                 <span className="ml-auto max-w-[45%] shrink-0 truncate text-[10px] text-faint">{ws.root}</span>
+                <button
+                  type="button"
+                  data-explorer-more
+                  aria-label={`更多操作：${ws.name}`}
+                  title="更多操作"
+                  onClick={(ev) => {
+                    ev.stopPropagation()
+                    openMenu(ev, ws.id, '.', true, true)
+                  }}
+                  className="hidden h-8 w-8 shrink-0 cursor-pointer items-center justify-center rounded text-faint active:bg-hover"
+                >
+                  <Ellipsis size={15} />
+                </button>
               </div>
               {open &&
                 (ws.exists === false ? (

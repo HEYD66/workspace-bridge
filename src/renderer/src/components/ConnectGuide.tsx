@@ -1,6 +1,6 @@
 // 接入向导：选地址 → 选客户端 → 复制配置片段；「测试连接」用这个 AI 的 token 真连一次
 import { CircleCheck, CircleX, FileDown, Loader2, PlugZap, TriangleAlert } from 'lucide-react'
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import type { ConnectionInfo, ConnectTestResult, ConnectWhich } from '../../../shared/api'
 import { clientSnippets, connectTargets, type ClientId } from '../../../shared/connectGuide'
 import { errText } from '../lib/format'
@@ -30,7 +30,12 @@ export function ConnectGuide({ agentId, info, reveal }: { agentId: string; info:
   const [exported, setExported] = useState<{ path?: string; error?: string }>()
   const [exporting, setExporting] = useState(false)
   // 换地址、换 AI、token 变了：上次的测试结果作废
-  useEffect(() => setResult(undefined), [agentId, which, info.token])
+  const testId = useRef(0)
+  useEffect(() => {
+    ++testId.current
+    setResult(undefined)
+    setTesting(false)
+  }, [agentId, target.url, target.which, info.token])
   // 换 AI、token 变了：存过的文件里是旧 token，要重新存
   useEffect(() => setExported(undefined), [agentId, info.token])
   // 选的地址没了（局域网关了、隧道停了）：回到本机
@@ -39,14 +44,16 @@ export function ConnectGuide({ agentId, info, reveal }: { agentId: string; info:
   }, [targets, which])
 
   const test = async () => {
+    const id = ++testId.current
     setTesting(true)
     setResult(undefined)
     try {
-      setResult(await window.bridge.testConnection(agentId, target.which))
+      const next = await window.bridge.testConnection(agentId, target.which)
+      if (id === testId.current) setResult(next)
     } catch (e) {
-      setResult({ ok: false, ms: 0, url: '', error: errText(e) })
+      if (id === testId.current) setResult({ ok: false, ms: 0, url: '', error: errText(e) })
     } finally {
-      setTesting(false)
+      if (id === testId.current) setTesting(false)
     }
   }
 
@@ -64,7 +71,7 @@ export function ConnectGuide({ agentId, info, reveal }: { agentId: string; info:
   const show = (text: string) => (reveal ? text : maskToken(text, info.token))
 
   return (
-    <div className="space-y-3 rounded-lg border border-line-soft bg-panel p-3">
+    <div className="min-w-0 space-y-3 rounded-xl border border-line bg-panel p-3 shadow-sm">
       <div className="flex flex-wrap items-center gap-2">
         <span className="text-xs text-muted">地址</span>
         <Segmented
@@ -80,9 +87,20 @@ export function ConnectGuide({ agentId, info, reveal }: { agentId: string; info:
           </span>
         )}
         <span className="flex-1" />
+        <CopyButton key={`${target.which}:${target.baseUrl}`} label={target.bearer ? '复制地址' : '复制链接'} text={async () => {
+          const current = connectTargets(await window.bridge.connectionInfo(agentId)).find((t) => t.which === target.which)
+          if (!current || current.url !== target.url || current.bearer !== target.bearer) throw new Error('接入信息已变更')
+          return current.url
+        }}
+          title={target.bearer ? '仅复制地址，认证信息需单独配置' : `复制${target.label}接入链接（含密钥）`} />
         <Button size="sm" onClick={() => void test()} disabled={testing} title="用这个 AI 的 token 对选中的地址发一次 initialize，测完马上关掉会话">
           {testing ? <Loader2 size={12} className="animate-spin" /> : <PlugZap size={12} />} 测试连接
         </Button>
+      </div>
+      <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1 text-[11px] text-muted">
+        <span className="rounded bg-canvas px-1.5 py-0.5 font-medium text-fg">{target.label}</span>
+        <code className="min-w-0 flex-1 truncate" title={target.baseUrl}>{target.baseUrl}</code>
+        <span className={target.bearer ? 'text-muted' : 'text-warn'}>{target.bearer ? '地址不含密钥，需另配认证' : '复制的链接含密钥'}</span>
       </div>
       {result && <TestResult r={result} />}
 
@@ -106,13 +124,13 @@ export function ConnectGuide({ agentId, info, reveal }: { agentId: string; info:
         ))}
       </div>
 
-      <div className="space-y-2">
+      <div key={`${target.which}:${snip.id}`} className="min-w-0 space-y-2">
         {snip.fields && (
           <div className="space-y-1.5" data-connect-fields>
             {snip.fields.map((f) => (
               <div key={f.label} className="flex items-center gap-2">
                 <span className="w-9 shrink-0 text-xs text-muted">{f.label}</span>
-                <code className="selectable min-w-0 flex-1 truncate rounded-md border border-line-soft bg-canvas px-2 py-1 font-mono text-[12px] text-[#c9d1d9]" title={reveal ? f.value : undefined}>
+                <code className="selectable min-w-0 flex-1 truncate rounded-md border border-line-soft bg-canvas px-2 py-1 font-mono text-[12px] text-fg" title={reveal ? f.value : undefined}>
                   {show(f.value)}
                 </code>
                 <CopyButton text={f.value} />
@@ -123,7 +141,7 @@ export function ConnectGuide({ agentId, info, reveal }: { agentId: string; info:
         {snip.code && snip.codeTitle && <div className="pt-1 text-[11px] text-muted">{snip.codeTitle}</div>}
         {snip.code ? (
           <div className="relative">
-            <pre className="selectable max-h-64 overflow-auto rounded-md border border-line-soft bg-canvas p-3 pr-20 font-mono text-[12px] leading-normal whitespace-pre-wrap break-all text-[#c9d1d9]">
+            <pre className="selectable max-h-64 overflow-auto rounded-lg border border-line-soft bg-canvas p-3 pr-20 font-mono text-[12px] leading-relaxed whitespace-pre-wrap break-all text-fg">
               {show(snip.code)}
             </pre>
             <div className="absolute top-2 right-2">

@@ -3,7 +3,7 @@ import { Archive, FileText, Stethoscope, TriangleAlert, Upload } from 'lucide-re
 import { useState, type ReactNode } from 'react'
 import type { ImportPreview, ImportResult } from '../../../shared/api'
 import { errText } from '../lib/format'
-import { Badge, Button, Card, CopyButton, cx, Switch } from './ui'
+import { Badge, Button, Card, CopyButton, cx, InfoTip, Switch } from './ui'
 
 type Pending = ImportPreview & { importId: string; file: string }
 
@@ -51,21 +51,21 @@ export function BackupCard() {
 
   return (
     <Card className="p-5">
-      <div className="mb-1 flex items-center gap-2 text-[13px] font-medium">
+      <div className="mb-3 flex items-center gap-2 text-[13px] font-medium">
         <Archive size={15} className="text-accent" /> 备份与恢复
+        <InfoTip>
+          <p>把工作区、AI 身份、职位、隧道设置、停用的工具、内置 AI 的模型提供方和用户级技能清单导出成一个 JSON 文件，换电脑或重装后导入。</p>
+          <p>API Key 不会导出（它是用这台电脑的系统加密存的），导入后要重新填。技能文件本身不在备份里，只记清单。</p>
+        </InfoTip>
       </div>
-      <p className="mb-3 text-xs leading-relaxed text-muted">
-        把工作区、AI 身份、职位、隧道设置、停用的工具、内置 AI 的模型提供方和用户级技能清单导出成一个 JSON 文件，换电脑或重装后导入。
-        API Key 不会导出（它是用这台电脑的系统加密存的），导入后要重新填。技能文件本身不在备份里，只记清单。
-      </p>
       <label className="mb-2 flex cursor-pointer items-start gap-3 text-xs text-fg">
         <span className="min-w-0 flex-1">
           包含 AI 的 token
-          <span className="block text-muted">
-            {withTokens
-              ? '导入后各个 AI 不用重新配置。拿到这个文件就能以这些 AI 的身份访问你的电脑，请像密码一样保管。'
-              : 'token 换成占位符，导入时这些 AI 会重新生成 token，要把新地址重新填到各个 AI 客户端。'}
-          </span>
+          <InfoTip className="ml-1">
+            <p>打开：导入后各个 AI 不用重新配置。</p>
+            <p>关闭：token 换成占位符，导入时这些 AI 会重新生成 token，要把新地址重新填到各个 AI 客户端。</p>
+          </InfoTip>
+          {withTokens && <span className="block text-warn">拿到这个文件就能以这些 AI 的身份访问你的电脑，请像密码一样保管。</span>}
         </span>
         <Switch aria-label="包含 AI 的 token" checked={withTokens} onChange={setWithTokens} />
       </label>
@@ -232,10 +232,9 @@ export function DiagnosticsCard() {
     <Card className="p-5">
       <div className="mb-1 flex items-center gap-2 text-[13px] font-medium">
         <Stethoscope size={15} className="text-accent" /> 诊断报告
+        <InfoTip>汇总版本、服务和隧道状态、外部程序、工作区、AI、最近 24 小时的调用和错误，方便发给别人帮忙排查。</InfoTip>
       </div>
-      <p className="mb-3 text-xs leading-relaxed text-muted">
-        汇总版本、服务和隧道状态、外部程序、工作区、AI、最近 24 小时的调用和错误，方便发给别人帮忙排查。不含 token 和 API Key；文件路径和名字还在，发出去前自己看一眼。
-      </p>
+      <p className="mb-3 text-xs leading-relaxed text-muted">不含 token 和 API Key；文件路径和名字还在，发出去前自己看一眼。</p>
       <div className="flex flex-wrap items-center gap-2">
         <Button size="sm" disabled={!!busy} onClick={() => void gen()}>
           {busy === 'gen' ? '生成中…' : report ? '重新生成' : '生成诊断报告'}

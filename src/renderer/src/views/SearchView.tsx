@@ -2,7 +2,7 @@ import { CaseSensitive, ChevronDown, ChevronRight, ChevronsDownUp, ChevronsUpDow
 import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent, type ReactNode } from 'react'
 import type { BridgeState, SearchFileResult, SearchMatch, SearchResult } from '../../../shared/api'
 import { FileIcon } from '../components/FileIcon'
-import { cx, EmptyState, IconButton, PanelHeader } from '../components/ui'
+import { cx, EmptyState, IconButton, InfoTip, PanelHeader } from '../components/ui'
 import { openFile } from '../lib/editorStore'
 import { errText } from '../lib/format'
 
@@ -25,6 +25,7 @@ interface Memo {
   result?: SearchResult
   error: string
   collapsed: string[]
+  activeKey?: string
 }
 
 // 切到别的分区时 SearchPanel 会卸载，回来时接着显示上次的搜索
@@ -62,6 +63,7 @@ const inputClass =
 function Toggle({ on, title, onClick, children }: { on: boolean; title: string; onClick: () => void; children: ReactNode }) {
   return (
     <button
+      data-search-toggle
       title={title}
       aria-label={title}
       aria-pressed={on}
@@ -107,6 +109,7 @@ function MatchRow({ f, m, active, onPick }: { f: SearchFileResult; m: SearchMatc
     <div
       onClick={() => onPick(false)}
       onDoubleClick={() => onPick(true)}
+      data-search-match
       title={`${f.path}，第 ${m.line} 行（双击固定标签）`}
       className={cx('flex h-[22px] cursor-pointer items-center gap-2 pr-2 pl-[38px] text-xs hover:bg-hover', active && 'bg-accent/15')}
     >
@@ -148,7 +151,7 @@ function FileGroup({
   const where = [wsName, dir].filter(Boolean).join(' · ')
   return (
     <div>
-      <div onClick={onToggle} title={wsName ? `${wsName}：${f.path}` : f.path} className="flex h-[22px] cursor-pointer items-center gap-1 pr-2 pl-1 hover:bg-hover">
+      <div data-search-file onClick={onToggle} title={wsName ? `${wsName}：${f.path}` : f.path} className="flex h-[22px] cursor-pointer items-center gap-1 pr-2 pl-1 hover:bg-hover">
         {collapsed ? <ChevronRight size={14} className="shrink-0 text-faint" /> : <ChevronDown size={14} className="shrink-0 text-faint" />}
         <FileIcon name={name} size={16} />
         <span className="truncate text-[13px] text-fg">{name}</span>
@@ -168,7 +171,7 @@ function FileGroup({
 }
 
 /** 侧栏的全文搜索（像 VS Code）：边输入边搜，结果按文件分组，点一行跳到编辑器里对应位置 */
-export function SearchPanel({ state }: { state: BridgeState }) {
+export function SearchPanel({ state, onOpenMatch }: { state: BridgeState; onOpenMatch?: () => void }) {
   const workspaces = state.workspaces ?? []
   const usable = workspaces.filter((w) => w.exists)
   // 整台电脑总在列表里，不算进「多个工作区」
@@ -180,7 +183,8 @@ export function SearchPanel({ state }: { state: BridgeState }) {
   const [error, setError] = useState(memo.error)
   const [busy, setBusy] = useState(false)
   const [collapsed, setCollapsed] = useState<Set<string>>(() => new Set(memo.collapsed))
-  const [activeKey, setActiveKey] = useState<string>()
+  const [activeKey, setActiveKey] = useState<string | undefined>(memo.activeKey)
+  const rootRef = useRef<HTMLDivElement>(null)
   const seq = useRef(0)
   const timer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
   const restored = useRef(!!memo.result)
@@ -190,12 +194,15 @@ export function SearchPanel({ state }: { state: BridgeState }) {
   const scope = opts.scope && usable.some((w) => w.id === opts.scope) ? opts.scope : ''
 
   useEffect(() => {
-    memo = { opts, showDetails, result, error, collapsed: [...collapsed] }
-  }, [opts, showDetails, result, error, collapsed])
+    memo = { opts, showDetails, result, error, collapsed: [...collapsed], activeKey }
+  }, [opts, showDetails, result, error, collapsed, activeKey])
 
   useEffect(() => {
-    inputRef.current?.focus()
-    inputRef.current?.select()
+    const inPhone = !!rootRef.current?.closest('[data-phone-shell]')
+    if (!inPhone || !memo.opts.query) {
+      inputRef.current?.focus()
+      inputRef.current?.select()
+    }
     return () => {
       // 卸载后迟到的结果不再处理
       seq.current++
@@ -275,6 +282,7 @@ export function SearchPanel({ state }: { state: BridgeState }) {
   const pick = (f: SearchFileResult, m: SearchMatch, pin: boolean) => {
     setActiveKey(`${fileKey(f)}:${m.line}`)
     openFile({ workspaceId: f.workspaceId, path: f.path, line: m.line, column: (m.ranges[0]?.[0] ?? 0) + 1, preview: !pin })
+    onOpenMatch?.()
   }
   const toggle = (k: string) =>
     setCollapsed((prev) => {
@@ -285,8 +293,8 @@ export function SearchPanel({ state }: { state: BridgeState }) {
     })
 
   return (
-    <div className="flex h-full flex-col">
-      <PanelHeader title="搜索">
+    <div ref={rootRef} className="flex h-full flex-col">
+      <PanelHeader title="搜索" info="搜索工作区里的文件内容。输入后自动搜索，Enter 立即搜。单击结果打开预览，双击固定标签。node_modules、out、dist 等目录默认不搜。">
         <IconButton title="重新搜索" disabled={!opts.query} onClick={searchNow} className="disabled:pointer-events-none disabled:opacity-40">
           <RefreshCw size={13} />
         </IconButton>
@@ -316,6 +324,7 @@ export function SearchPanel({ state }: { state: BridgeState }) {
           <div className="relative min-w-0 flex-1">
             <input
               ref={inputRef}
+              data-search-input
               value={opts.query}
               onChange={(e) => set('query', e.target.value)}
               onKeyDown={onKeyDown}
@@ -323,7 +332,7 @@ export function SearchPanel({ state }: { state: BridgeState }) {
               spellCheck={false}
               className={cx(inputClass, 'pr-[74px]', error && 'border-bad/60 focus:border-bad')}
             />
-            <div className="absolute top-1/2 right-1.5 flex -translate-y-1/2 items-center gap-0.5">
+            <div data-search-toggles className="absolute top-1/2 right-1.5 flex -translate-y-1/2 items-center gap-0.5">
               <Toggle on={opts.caseSensitive} title="区分大小写（Alt+C）" onClick={() => set('caseSensitive', !opts.caseSensitive)}>
                 <CaseSensitive size={14} />
               </Toggle>
@@ -347,9 +356,11 @@ export function SearchPanel({ state }: { state: BridgeState }) {
               <input value={opts.include} onChange={(e) => set('include', e.target.value)} onKeyDown={onKeyDown} placeholder="例如 src/**, *.ts" spellCheck={false} className={inputClass} />
             </div>
             <div>
-              <div className="mb-1 text-[11px] text-muted">排除的文件</div>
+              <div className="mb-1 text-[11px] text-muted">
+                排除的文件
+                <InfoTip className="ml-1">「包含」和「排除」都用逗号分隔多个规则。已默认跳过 node_modules、.git、out、dist、build 等目录和 .gitignore 里写的。</InfoTip>
+              </div>
               <input value={opts.exclude} onChange={(e) => set('exclude', e.target.value)} onKeyDown={onKeyDown} placeholder="例如 *.test.ts, docs" spellCheck={false} className={inputClass} />
-              <div className="mt-1 text-[11px] leading-relaxed text-faint">逗号分隔。已默认跳过 node_modules、.git、out、dist、build 等目录和 .gitignore 里写的</div>
             </div>
           </div>
         )}

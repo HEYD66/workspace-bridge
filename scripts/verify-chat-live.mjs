@@ -158,12 +158,20 @@ async function main() {
   const l6b = await waitFor(async () => { const v = await live(); return v && !v.rows.some((r) => r.id === 'a-2') ? v : null }, 40, 150)
   check('4b as soon as he says something the line is gone', !!l6b, l6b ?? (await live()))
 
-  // ===== 5. picked participants: only they are waited for =====
+  // ===== 5. picked participants: only they are waited for (even on @所有人) =====
   await desk.ev(`window.bridge.setGroupChatParticipants(${J(CH)}, ['a-1'])`)
   await sleep(500)
   await say('只问 Alice 一个人')
   const l7 = await waitFor(async () => { const v = await live(); return v && v.rows.length === 1 ? v : null }, 40, 250)
   check('5 with only Alice picked to take part, only Alice is listed after you send; Bob and Carol are not mentioned', !!l7 && l7.rows[0].id === 'a-1' && l7.offline === '', l7 ?? (await live()))
+  // pick Alice (online) and Carol (offline), leaving Bob (online) outside the group; send @所有人
+  await desk.ev(`window.bridge.setGroupChatParticipants(${J(CH)}, ['a-1', 'a-3'])`)
+  await sleep(500)
+  await say('@所有人 挑人后再点全体')
+  const l8 = await waitFor(async () => { const v = await live(); return v && v.rows.length === 1 && v.offline.includes('Carol') ? v : null }, 40, 250)
+  const bobRead = await B.call('chat_read', { channel: CH })
+  const bobSawAll = JSON.stringify(bobRead.data).includes('挑人后再点全体')
+  check('5b in a group with picked participants (Alice online, Carol offline; Bob online outside), @所有人 lists only Alice in the live bar and Carol as offline—never outsider Bob, who also cannot read the message', !!l8 && l8.rows.map((r) => r.id).join() === 'a-1' && l8.offline.includes('Carol') && !l8.offline.includes('Bob') && bobSawAll === false, { l8, bobSawAll })
   for (const x of [A, B]) await x.close().catch(() => undefined)
 }
 main()

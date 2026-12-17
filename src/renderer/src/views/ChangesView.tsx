@@ -147,7 +147,7 @@ export function ChangesList({ state, selected, onSelect }: { state: BridgeState;
     })
   return (
     <div className="flex h-full flex-col">
-      <PanelHeader title="改动">
+      <PanelHeader title="改动" info="AI 用 write_file / edit_file / apply_patch / move / delete 改文件前，会自动把旧内容存成检查点。选中一个可以看净改动、逐个文件看 diff，并回滚这一步、整个会话或只回滚选中的文件。回滚前会先预演，有冲突时不会写任何文件。">
         {loading && <span className="text-[11px] text-faint">刷新中…</span>}
         <button
           type="button"

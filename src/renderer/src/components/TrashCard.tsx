@@ -2,7 +2,7 @@ import { File, Folder, RefreshCw, Sparkles, Trash2, Undo2 } from 'lucide-react'
 import { useCallback, useEffect, useState } from 'react'
 import type { BridgeState, TrashEntry } from '../../../shared/api'
 import { errText, formatBytes, timeAgo } from '../lib/format'
-import { Badge, Button, Card, ConfirmButton } from './ui'
+import { Badge, Button, Card, ConfirmButton, InfoTip } from './ui'
 
 /** 一次最多画这么多行，再多只提示数量（回收站可能积了几千项） */
 const MAX_ROWS = 200
@@ -77,6 +77,11 @@ export function TrashCard({ state }: { state: BridgeState }) {
       <div className="flex items-center gap-2">
         <Trash2 size={15} className="text-accent" />
         <span className="text-[13px] font-medium">回收站</span>
+        <InfoTip>
+          <p>AI 和你删除、覆盖的文件，回滚时移走的新建文件，删掉的技能都在这里，所有工作区共用一个。</p>
+          <p>恢复是放回原来的位置；那里已经有同名的东西就不覆盖。</p>
+          <p>AI 也能看、恢复和清空（trash_list / trash_restore / trash_empty）。</p>
+        </InfoTip>
         {items && (
           <Badge>
             {list.length} 项{list.length ? ` · ${capped ? '至少 ' : ''}${formatBytes(total)}` : ''}
@@ -93,10 +98,7 @@ export function TrashCard({ state }: { state: BridgeState }) {
           )}
         </div>
       </div>
-      <p className="mt-1 mb-3 text-xs leading-relaxed text-muted">
-        AI 和你删除、覆盖的文件，回滚时移走的新建文件，删掉的技能都在这里，所有工作区共用一个。恢复是放回原来的位置；那里已经有同名的东西就不覆盖。AI 也能看、恢复和清空（trash_list / trash_restore /
-        trash_empty）。
-      </p>
+      <div className="mb-3" />
       {error && <div className="mb-2 text-xs text-bad">{error}</div>}
       {note && <div className="mb-2 text-xs text-ok">{note}</div>}
       {items === null ? (

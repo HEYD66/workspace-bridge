@@ -105,7 +105,7 @@ describe('开场说明里的两段（纯函数）', () => {
   })
 
   it('摘要里手写的密钥再遮一道：XXX_KEY=值、password: 值、带引号的；普通的等号不动', () => {
-    expect(maskSecrets('OPENAI_API_KEY=sk-abcdef123456 node run.js')).toBe('OPENAI_API_KEY=[已遮住] node run.js')
+    expect(maskSecrets('OPENAI_API_KEY=fixture_key_abcdef123456 node run.js')).toBe('OPENAI_API_KEY=[已遮住] node run.js')
     expect(maskSecrets('curl -u me --password: "hunter2222" x')).toBe('curl -u me --password: [已遮住] x')
     expect(maskSecrets("set DB_PASSWD='p@ssw0rd!' && go")).toBe('set DB_PASSWD=[已遮住] && go')
     expect(maskSecrets('NODE_ENV=production npm run build --port=8765')).toBe('NODE_ENV=production npm run build --port=8765')
@@ -324,6 +324,7 @@ describe('换了会话再连上来', () => {
     const first = a.getInstructions() ?? ''
     expect(first).toContain('## 这个项目的资料')
     expect(first).toContain('HANDOFF.md')
+    expect(first).not.toContain('现在做到第三步')
     expect(first).not.toContain('## 你上次停在这里')
 
     const saved = data(await call(a, 'memory_save', { scope: 'shared', title: '上线的规矩', content: '正文只能用 memory_read 看' }))

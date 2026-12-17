@@ -1,4 +1,4 @@
-// 模型提供方：OpenAI 兼容的 /chat/completions 和 Anthropic 的 /v1/messages，流式请求和解析。
+// 模型提供方：OpenAI 兼容的 /chat/completions、显式 /responses 文本请求和 Anthropic 的 /v1/messages。
 // 不 import electron：fetch 由主进程注入（Electron net.fetch，跟随系统代理）
 import crypto from 'node:crypto'
 import type { ProviderKind } from '../types'
@@ -60,7 +60,7 @@ export interface ChatResult {
   reasoning: string
   toolCalls: ParsedToolCall[]
   usage: { input: number; output: number }
-  /** openai 的 finish_reason / anthropic 的 stop_reason */
+  /** Chat Completions 的 finish_reason、Anthropic 的 stop_reason 或 Responses 未完成原因 */
   stopReason?: string
 }
 
@@ -77,6 +77,18 @@ export class ProviderError extends Error {
 const ANTHROPIC_VERSION = '2023-06-01'
 const ANTHROPIC_MAX_TOKENS = 8192
 const MAX_ERROR_CHARS = 2000
+
+/** 仅匹配已知的旧版本，不用失败重发试探上限，也不把同系列的新版本一并压低。 */
+const SMALL_OUTPUT_MODELS = new Set([
+  'gpt-3.5-turbo', 'gpt-3.5-turbo-0125', 'gpt-3.5-turbo-1106',
+  'gpt-4-turbo', 'gpt-4-turbo-2024-04-09', 'gpt-4-turbo-preview', 'gpt-4-0125-preview', 'gpt-4-1106-preview', 'gpt-4o-2024-05-13',
+  'claude-3-haiku-20240307', 'claude-3-sonnet-20240229', 'claude-3-opus-20240229'
+])
+
+function outputBudget(req: ChatRequest): number | undefined {
+  if (!req.maxTokens) return undefined
+  return SMALL_OUTPUT_MODELS.has(req.model.toLowerCase()) ? Math.min(req.maxTokens, 4096) : req.maxTokens
+}
 
 // ---------- 小工具：解析不可信的 JSON ----------
 
@@ -219,6 +231,44 @@ function finishCall(c: { id: string; name: string; args: string }): ParsedToolCa
 
 // ---------- OpenAI 兼容 ----------
 
+const responsesEndpoint = /\/responses\/?$/i
+
+/** 只有显式填写 /responses 的无工具文本请求走此协议，绝不在两个端点间自动重试。 */
+async function textResponse(fetchFn: FetchLike, conn: ProviderConn, req: ChatRequest): Promise<ChatResult> {
+  const res = await request(fetchFn, conn.baseUrl, {
+    method: 'POST',
+    headers: headers(conn, false, true),
+    body: JSON.stringify({
+      model: req.model,
+      instructions: req.system || undefined,
+      input: req.items.map((it) => ({ role: it.role, content: it.text })),
+      max_output_tokens: outputBudget(req),
+      stream: false,
+      store: false
+    }),
+    signal: req.signal
+  })
+  const j = obj(await res.json())
+  const reason = str(obj(j.incomplete_details).reason)
+  let incomplete = j.status === 'incomplete' || !!reason
+  if (j.error || (j.status && j.status !== 'completed' && j.status !== 'incomplete')) {
+    throw new ProviderError(`提供方未完成回答：${pickMessage(j.error) ?? str(j.status)}`)
+  }
+  const usage = obj(j.usage)
+  const parts: string[] = []
+  for (const raw of Array.isArray(j.output) ? j.output : []) {
+    const item = obj(raw)
+    if (item.status === 'incomplete') incomplete = true
+    if (item.type !== 'message' || !Array.isArray(item.content)) continue
+    for (const block of item.content) if (obj(block).type === 'output_text') parts.push(str(obj(block).text))
+  }
+  return {
+    text: parts.join('\n') || str(j.output_text), reasoning: '', toolCalls: [],
+    usage: { input: num(usage.input_tokens), output: num(usage.output_tokens) },
+    stopReason: incomplete ? (reason === 'max_output_tokens' ? reason : 'incomplete') : str(j.status) || undefined
+  }
+}
+
 function openaiMessages(system: string, items: ConvItem[]): Obj[] {
   const out: Obj[] = []
   if (system) out.push({ role: 'system', content: system })
@@ -251,8 +301,11 @@ async function streamOpenAI(fetchFn: FetchLike, conn: ProviderConn, req: ChatReq
     body.tools = req.tools.map((t) => ({ type: 'function', function: { name: t.name, description: t.description, parameters: t.parameters } }))
   }
   if (req.temperature !== undefined) body.temperature = req.temperature
-  if (req.maxTokens) body.max_tokens = req.maxTokens
-  const res = await request(fetchFn, `${conn.baseUrl}/chat/completions`, {
+  if (req.maxTokens) {
+    const modern = /^(?:o[134]|gpt-[5-9])(?:[.-]|$)/i.test(req.model)
+    body[modern ? 'max_completion_tokens' : 'max_tokens'] = outputBudget(req)
+  }
+  const res = await request(fetchFn, `${conn.baseUrl.replace(responsesEndpoint, '')}/chat/completions`, {
     method: 'POST',
     headers: headers(conn, true, true),
     body: JSON.stringify(body),
@@ -316,11 +369,15 @@ async function streamOpenAI(fetchFn: FetchLike, conn: ProviderConn, req: ChatReq
     const choice = obj(Array.isArray(j.choices) ? j.choices[0] : undefined)
     applyDelta(obj(choice.message), true)
     readUsage(j.usage)
-    out.stopReason = str(choice.finish_reason) || undefined
+    out.stopReason = str(choice.finish_reason) || str(choice.stop_reason) || str(j.finish_reason) || str(j.stop_reason) || undefined
   } else {
+    let done = false
     for await (const data of sseData(res)) {
       h.onActivity?.()
-      if (data.trim() === '[DONE]') break
+      if (data.trim() === '[DONE]') {
+        done = true
+        break
+      }
       const chunk = parseJson(data)
       if (!chunk) continue
       // OpenRouter 等会在流中间发 { error }（例如上游超时）
@@ -330,8 +387,11 @@ async function streamOpenAI(fetchFn: FetchLike, conn: ProviderConn, req: ChatReq
       // Kimi 把 usage 放在 choice 里
       if (choice.usage) readUsage(choice.usage)
       applyDelta(obj(choice.delta), false)
-      if (str(choice.finish_reason)) out.stopReason = str(choice.finish_reason)
+      const stop = str(choice.finish_reason) || str(choice.stop_reason) || str(chunk.finish_reason) || str(chunk.stop_reason)
+      // 最终原因之后可能还有用量包，不让其默认值覆盖已收到的截断信号。
+      if (stop && (!out.stopReason || out.stopReason === 'stop')) out.stopReason = stop
     }
+    if (!done && !out.stopReason) out.stopReason = 'incomplete'
   }
 
   out.toolCalls = [...calls.entries()]
@@ -376,7 +436,7 @@ function anthropicMessages(items: ConvItem[]): AnthropicMessage[] {
 async function streamAnthropic(fetchFn: FetchLike, conn: ProviderConn, req: ChatRequest, h: StreamHandlers): Promise<ChatResult> {
   const body: Obj = {
     model: req.model,
-    max_tokens: req.maxTokens ?? ANTHROPIC_MAX_TOKENS,
+    max_tokens: outputBudget(req) ?? ANTHROPIC_MAX_TOKENS,
     messages: anthropicMessages(req.items),
     stream: true
   }
@@ -393,6 +453,26 @@ async function streamAnthropic(fetchFn: FetchLike, conn: ProviderConn, req: Chat
 
   const out: ChatResult = { text: '', reasoning: '', toolCalls: [], usage: { input: 0, output: 0 } }
   const blocks = new Map<number, { type: string; id: string; name: string; json: string }>()
+  // 有些兼容服务忽略 stream，仍须检查整包的 stop_reason。
+  if (res.headers.get('content-type')?.includes('application/json')) {
+    const j = obj(await res.json())
+    if (j.error) throw new ProviderError(`提供方返回错误：${pickMessage(j.error) ?? '请求失败'}`)
+    out.stopReason = str(j.stop_reason) || undefined
+    const u = obj(j.usage)
+    out.usage = { input: num(u.input_tokens) + num(u.cache_creation_input_tokens) + num(u.cache_read_input_tokens), output: num(u.output_tokens) }
+    for (const raw of Array.isArray(j.content) ? j.content : []) {
+      const b = obj(raw)
+      if (b.type === 'text') {
+        out.text += str(b.text)
+        h.onText?.(str(b.text))
+      } else if (b.type === 'tool_use' && str(b.name)) {
+        h.onToolCall?.(str(b.name))
+        out.toolCalls.push(finishCall({ id: str(b.id), name: str(b.name), args: JSON.stringify(b.input ?? {}) }))
+      }
+    }
+    return out
+  }
+  let done = false
   for await (const data of sseData(res)) {
     h.onActivity?.()
     const ev = parseJson(data)
@@ -434,17 +514,21 @@ async function streamAnthropic(fetchFn: FetchLike, conn: ProviderConn, req: Chat
       }
       case 'message_delta': {
         const stop = str(obj(ev.delta).stop_reason)
-        if (stop) out.stopReason = stop
+        if (stop && (!out.stopReason || out.stopReason === 'end_turn')) out.stopReason = stop
         const u = obj(ev.usage)
         if ('output_tokens' in u) out.usage.output = num(u.output_tokens)
         break
       }
+      case 'message_stop':
+        done = true
+        break
       case 'error': {
         const err = obj(ev.error)
         throw new ProviderError(`提供方返回错误：${pickMessage(err) ?? data}${str(err.type) ? `（${str(err.type)}）` : ''}`)
       }
     }
   }
+  if (!done && !out.stopReason) out.stopReason = 'incomplete'
   out.toolCalls = [...blocks.entries()]
     .sort((a, b) => a[0] - b[0])
     .map(([, b]) => b)
@@ -457,12 +541,15 @@ async function streamAnthropic(fetchFn: FetchLike, conn: ProviderConn, req: Chat
 
 /** 流式请求一次模型回复；中止时抛出 fetch 的 AbortError，调用方看 signal.aborted 判断 */
 export function streamChat(fetchFn: FetchLike, conn: ProviderConn, req: ChatRequest, h: StreamHandlers = {}): Promise<ChatResult> {
+  if (conn.kind === 'openai' && responsesEndpoint.test(conn.baseUrl) && !req.tools.length && req.items.every((i) => i.role === 'user')) {
+    return textResponse(fetchFn, conn, req)
+  }
   return conn.kind === 'anthropic' ? streamAnthropic(fetchFn, conn, req, h) : streamOpenAI(fetchFn, conn, req, h)
 }
 
 /** 调提供方的模型列表接口：openai 兼容 GET /models，anthropic GET /v1/models */
 export async function listModels(fetchFn: FetchLike, conn: ProviderConn, signal?: AbortSignal): Promise<string[]> {
-  const url = conn.kind === 'anthropic' ? `${conn.baseUrl}/v1/models?limit=1000` : `${conn.baseUrl}/models`
+  const url = conn.kind === 'anthropic' ? `${conn.baseUrl}/v1/models?limit=1000` : `${conn.baseUrl.replace(responsesEndpoint, '')}/models`
   const res = await request(fetchFn, url, { method: 'GET', headers: headers(conn, false, false), signal })
   let j: unknown
   try {

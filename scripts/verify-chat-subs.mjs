@@ -91,7 +91,11 @@ async function main() {
 
   const info = () => desk.ev(`window.bridge.getState().then((s) => { const c = s.chat.channels.find((c) => c.id === ${JSON.stringify(CH)}); return { lead: c?.leadId ?? null, subs: c?.subIds ?? null } })`)
   const drain = async () => { for (const x of ALL) await x.call('whoami') }
-  const pickLead = (id) => desk.ev(`(() => { const s = document.querySelector('select[aria-label="主脑"]'); if (!s) return false; Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value').set.call(s, ${JSON.stringify(id)}); s.dispatchEvent(new Event('change', { bubbles: true })); return true })()`)
+  const pickLead = async (id) => {
+    await desk.ev(`document.querySelector('[data-lead-picker]')?.click()`)
+    await sleep(150)
+    return desk.ev(`document.querySelector('[data-lead-option="${id}"]')?.click()`)
+  }
   const picker = () => desk.ev(`(() => { const b = document.querySelector('[data-sub-picker]'); return b ? { text: b.innerText.replace(/\\s+/g, ' ').trim(), disabled: b.disabled } : null })()`)
   const openPicker = () => desk.ev(`(() => { const b = document.querySelector('[data-sub-picker]'); if (!b || b.disabled) return false; if (!document.querySelector('[data-sub-list]')) b.click(); return true })()`)
   const options = () => desk.ev(`[...document.querySelectorAll('[data-sub-option]')].map((o) => ({ id: o.getAttribute('data-sub-option'), on: o.getAttribute('aria-checked') === 'true', text: o.innerText.replace(/\\s+/g, ' ').trim() }))`)
@@ -99,11 +103,11 @@ async function main() {
   const inList = (label) => desk.ev(`(() => { const b = [...document.querySelectorAll('[data-sub-list] button')].find((x) => x.innerText.trim() === ${JSON.stringify(label)}); if (!b || b.disabled) return false; b.click(); return true })()`)
 
   // ===== 1. pick the lead and the sub-agents before starting =====
-  check('1 header has the switch', typeof page === 'string' && page.includes('灵感激荡') && page.includes('分工明确'), String(page).slice(0, 300))
-  await clickSeg('分工明确')
+  check('1 header has the switch', typeof page === 'string' && page.includes('灵感激荡') && page.includes('代理模式'), String(page).slice(0, 300))
+  await clickSeg('代理模式')
   await sleep(400)
   const p0 = await picker()
-  check('1 after clicking 分工明确: a 子代理 picker appears, disabled until a lead is chosen', p0 && p0.disabled === true && p0.text.includes('子代理'), p0)
+  check('1 after clicking 代理模式: a 子代理 picker appears, disabled until a lead is chosen', p0 && p0.disabled === true && p0.text.includes('子代理'), p0)
   await pickLead('a-1')
   await sleep(400)
   const p1 = await picker()
@@ -207,6 +211,40 @@ async function main() {
   check('4 back in brainstorm: Carol\'s message is for everyone', s5.data.only_visible_to === undefined && rd5.data.messages.some((m) => m.text.includes('大家看看这个方案')), [s5.data, rd5.data])
   const bad2 = await desk.ev(`window.bridge.setGroupChatSubs(${JSON.stringify(CH)}, ['a-4']).then(() => 'ok', (e) => String(e.message ?? e))`)
   check('4 picking sub-agents in brainstorm is refused', typeof bad2 === 'string' && bad2.includes('先选主脑'), bad2)
+  // Use the same local groups as the team sidebar, without changing project permissions.
+  await desk.ev(`(() => {
+    const key = 'wb.team.member-groups.v1'
+    localStorage.setItem(key, JSON.stringify({ groups: [{ id: 'dev', name: 'Dev', collapsed: true }], membership: [['a-1','dev'], ['a-2','dev'], ['a-3','dev']] }))
+    window.dispatchEvent(new StorageEvent('storage', { key }))
+    return true
+  })()`)
+  const press = async (selector) => {
+    await desk.ev(`document.querySelector(${JSON.stringify(selector)}).click()`)
+    await sleep(180)
+  }
+  await press('[data-part-picker]')
+  await press('[data-group-check="dev"]')
+  await press('[data-group-toggle="dev"]')
+  const grouped = await options()
+  check('5 the group checkbox deselects all three participants in Dev', grouped.length === 3 && grouped.every((a) => !a.on), grouped)
+  await inList('取消')
+  await sleep(200)
+  await clickSeg('代理模式')
+  await sleep(300)
+  await press('[data-lead-picker]')
+  await press('[data-group-toggle="dev"]')
+  const leadChoices = await desk.ev(`[document.querySelectorAll('[data-lead-option]').length, document.querySelectorAll('[data-sub-list] [role=checkbox]').length]`)
+  check('5 a lead is single choice even when grouped', JSON.stringify(leadChoices) === '[3,0]', leadChoices)
+  await press('[data-lead-option="a-1"]')
+  await press('[data-sub-picker]')
+  await press('[data-group-toggle="dev"]')
+  const subChoices = await options()
+  check('5 the lead is absent from the group of sub-agent candidates', subChoices.length === 2 && subChoices.every((a) => a.id !== 'a-1'), subChoices)
+  await press('[data-group-check="dev"]')
+  await inList('选好了')
+  await sleep(250)
+  const summary = await picker()
+  check('5 only the ungrouped candidate remains and the change is pending', summary.text.includes('1/3') && (await info()).lead === null, summary)
   for (const x of ALL) await x.close().catch(() => undefined)
 }
 main()

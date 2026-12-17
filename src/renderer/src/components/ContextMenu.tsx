@@ -188,6 +188,7 @@ function Item({ a, active, confirming, onHover, onPress }: { a: MenuAction; acti
   return (
     <div
       role="menuitem"
+      data-menu-id={a.id}
       aria-disabled={off || undefined}
       title={disabledReason(a)}
       onMouseEnter={onHover}

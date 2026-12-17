@@ -1,22 +1,37 @@
 @echo off
-setlocal
-cd /d "%~dp0"
+setlocal EnableExtensions DisableDelayedExpansion
+echo [Workspace Bridge] Checking running instance and build...
+cd /d "%~dp0" || exit /b 1
 
-rem Keep this file ASCII only. cmd.exe mis-parses batch files that contain
-rem UTF-8 CJK text: it drops a few bytes at some line starts, which turns the
-rem line into a bogus command (e.g. "echo xxx" becomes "'xxx' is not
-rem recognized"). English messages here, Chinese docs in HANDOFF.md.
-
-rem Inherited from Electron-based terminals: makes electron.exe run as node.
+rem ASCII only. A launcher with redirected stdin must never wait for a key.
 set "ELECTRON_RUN_AS_NODE="
+set "WB_LAUNCH_EXE=%CD%\node_modules\electron\dist\electron.exe"
+set "FORCE="
+if /i "%~1"=="build" set "FORCE=1"
 
-rem A second instance would quit immediately and focus the old window, which
-rem runs the OLD code. Ask the user to close the running one first.
-powershell -NoProfile -Command "if (Get-Process electron -ErrorAction SilentlyContinue | Where-Object { $_.Path -like '%~dp0*' }) { exit 1 }"
-if errorlevel 1 (
-  echo Workspace Bridge is already running.
-  echo Close the app window first, then run this file again.
-  pause
+rem One PowerShell process. Only src is recursive; config files are literal paths.
+rem Exit codes: 0 current, 10 build, 20 existing instance, other check error.
+"%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe" -NoLogo -NoProfile -NonInteractive -Command ^
+  "$ErrorActionPreference = 'Stop';" ^
+  "if (Get-Process -Name electron -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $env:WB_LAUNCH_EXE }) { exit 20 };" ^
+  "if ($env:FORCE) { exit 10 };" ^
+  "$main = 'out\main\index.js';" ^
+  "foreach ($file in $main,'out\preload\index.cjs','out\renderer\index.html') { if (-not [IO.File]::Exists($file)) { exit 10 } };" ^
+  "$built = [IO.File]::GetLastWriteTimeUtc($main);" ^
+  "foreach ($file in 'electron.vite.config.ts','package.json','tsconfig.json') { if ([IO.File]::GetLastWriteTimeUtc($file) -gt $built) { exit 10 } };" ^
+  "$dirs = [Collections.Generic.Stack[string]]::new(); $dirs.Push('src');" ^
+  "while ($dirs.Count) { foreach ($entry in ([IO.DirectoryInfo]::new($dirs.Pop())).EnumerateFileSystemInfos()) {" ^
+  "if ($entry.Attributes -band [IO.FileAttributes]::ReparsePoint) { continue };" ^
+  "if ($entry -is [IO.DirectoryInfo]) { $dirs.Push($entry.FullName) } elseif ($entry.LastWriteTimeUtc -gt $built) { exit 10 }" ^
+  "} }; exit 0"
+set "CHECK_RESULT=%ERRORLEVEL%"
+if "%CHECK_RESULT%"=="20" (
+  echo Workspace Bridge is already running. Close its window first.
+  exit /b 1
+)
+if "%CHECK_RESULT%"=="10" set "FORCE=1"
+if not "%CHECK_RESULT%"=="0" if not "%CHECK_RESULT%"=="10" (
+  echo Startup check failed with code %CHECK_RESULT%.
   exit /b 1
 )
 
@@ -26,7 +41,6 @@ if not exist "node_modules\" (
   call npm install
   if errorlevel 1 (
     echo npm install failed. See the errors above.
-    pause
     exit /b 1
   )
 )
@@ -37,18 +51,11 @@ if not exist "node_modules\electron\dist\electron.exe" (
   call node node_modules\electron\install.js
   if errorlevel 1 (
     echo Electron download failed. See the errors above.
-    pause
     exit /b 1
   )
 )
 
-rem Rebuild only when a source file is newer than the last build output.
-rem Use "start.bat build" to force a rebuild.
-set "FORCE="
-if /i "%~1"=="build" set "FORCE=1"
 if defined FORCE goto do_build
-powershell -NoProfile -Command "$out = Get-Item 'out\main\index.js' -ErrorAction SilentlyContinue; if (-not $out) { exit 1 }; $src = Get-ChildItem 'src','electron.vite.config.ts','package.json','tsconfig.json' -Recurse -File -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending | Select-Object -First 1; if ($src -and $src.LastWriteTime -gt $out.LastWriteTime) { exit 1 }; exit 0"
-if errorlevel 1 goto do_build
 
 echo [3/3] Sources unchanged, skipping build.
 goto launch
@@ -58,7 +65,6 @@ echo [3/3] Building...
 call npm run build
 if errorlevel 1 (
   echo Build failed. See the errors above.
-  pause
   exit /b 1
 )
 

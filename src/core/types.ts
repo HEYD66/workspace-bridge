@@ -22,7 +22,55 @@ export interface Agent {
   roleId?: string
   /** 能用「整台电脑」工作区（本机任意盘的绝对路径）；不设 = 不能，只能用用户添加的工作区 */
   machineAccess?: boolean
+  /**
+   * 工具范围。不设 = 完整工具集。
+   * true = 精简模式：只给文件读写和终端的十几个工具，工具说明和开场说明是简短的英文（src/core/liteTools.ts）。
+   * 给对工具数量、说明写法有限制的客户端用（比如 Gemini 网页版的自定义 MCP）。
+   * 'chat' = 只群聊：只给群聊用的几个工具，没有文件和终端。给只参与讨论的网页 AI 用
+   */
+  lite?: boolean | 'chat'
+  /**
+   * 工具按需加载（只对完整工具集起作用，精简 / 只群聊时忽略）：'lazy' = tools/list 只放常用的十几个工具和
+   * tool_search / tool_describe / tool_call，开场说明里附「工具名：一句话用途」的目录，要用别的工具时再取说明、经 tool_call 调。
+   * 能做的事和完整工具集一样，只是省上下文。不设 = 一次给全部工具的全文
+   */
+  toolMode?: 'lazy'
+  /**
+   * 这个身份接的是什么客户端（只是标签 + 团队页一键套用工具档用，不影响别的）：
+   * 'gemini-web' = Gemini 网页版，'arena' = Arena 的网页 AI；不设 = 未指定。两者现在都套用「全部工具，按需加载」
+   */
+  client?: 'gemini-web' | 'arena'
+  /**
+   * 默认项目：工具没传 workspace 时用哪个。
+   * - 不设 = 原有语义：握手时取界面当前打开的项目，会话内不变（这个字段出现以前建的身份都是这样，不迁移）
+   * - 'none' = 大厅，不选项目：要用项目的工具（文件、命令、任务、项目记忆、简报）每次都要传 workspace，不传就拒绝；群聊默认发大厅
+   * - 其余 = 工作区 id，用户给这个身份选定的项目。后来失权、被移除或目录没了就报错，不退到别的项目
+   * 新建的外部身份写 'none'
+   */
+  defaultWorkspace?: string
+  /** 接入后进群值守：true = 握手一开头就告诉它先进群（没有群聊工具的档位不起作用）；不设 = 关 */
+  duty?: boolean
+  /** 兼容字段：保留旧版预设，不作为报到地点或授权。新写只接受 general 或清空；自动报到固定大厅。 */
+  dutyChannel?: string
 }
+
+/** Agent.defaultWorkspace 的「大厅，不选项目」 */
+export const NO_DEFAULT_WORKSPACE = 'none'
+
+/** 团队页能改的身份设置。roleId、defaultWorkspace、dutyChannel 传空字符串表示去掉 */
+export type AgentPatch = Partial<Pick<Agent, 'name' | 'color' | 'roleId' | 'machineAccess' | 'lite' | 'defaultWorkspace' | 'duty' | 'dutyChannel'>> & {
+  /** 'lazy' 打开按需加载，'' 关掉；不传是不动 */
+  toolMode?: 'lazy' | ''
+  /** 客户端标签；'' 是去掉 */
+  client?: 'gemini-web' | 'arena' | ''
+}
+
+/**
+ * 新建身份时一并给的设置（T-49）：默认项目、值守开关，外加 joinWorkspace；dutyChannel 仅为兼容参数。
+ * joinWorkspace：管理员在团队页新建表单里点了「创建并加入〈项目〉」，要把这个新身份加进这个受限项目的成员名单。
+ * 只能和 defaultWorkspace 是同一个项目；不给就不动任何成员名单（光写 defaultWorkspace 不算授权）。它不存进身份里
+ */
+export type AgentCreateExtra = Pick<Agent, 'defaultWorkspace' | 'duty' | 'dutyChannel'> & { joinWorkspace?: string }
 
 /** 职位：一个名字加一段职责说明，连接时下发给 AI。不带任何权限 */
 export interface Role {
@@ -342,7 +390,82 @@ export interface BridgeState {
 }
 
 // ========== 群聊 ==========
-// 约定（.team/chat-contract.md）里叫 ChatMessage / ChatState，和内置 AI 对话的 ChatMessage 重名，这里改叫 GroupMessage / GroupChatState
+// 群聊类型用 GroupMessage / GroupChatState，避免与内置 AI 对话重名
+
+export interface GroupSummary {
+  rev: number
+  fromSeq: number
+  throughSeq: number
+  updatedAt: number
+  text: string
+  by: string
+  handoffApproved: boolean
+  keepRecent?: number
+}
+
+export interface GroupCompactionOptions {
+  mode?: 'meta' | 'auto' | 'rules' | 'model'
+  model?: CompactionModelRef | null
+  keepRecent?: number
+  /** 手动生成时固定弹窗中确认的消息范围，后到消息留到下一次。 */
+  throughSeq?: number
+  baseRev?: number
+}
+
+export const GROUP_KEEP_RECENT_LIMITS = { min: 5, max: 500 } as const
+export const GROUP_SUMMARY_LIMIT = 12_000
+
+/** 自由格式摘要不能按内置标题拆解。优先保留当期全文，旧稿只在完整行之间取舍。 */
+export function joinCompactionText(previous: string, current: string): string {
+  if (!previous || current === previous) return current
+  if (!current) return previous
+  const divider = '\n\n---\n\n'
+  const room = GROUP_SUMMARY_LIMIT - current.length - divider.length
+  if (previous.length <= room) return previous + divider + current
+  const notice = '（早期摘要部分省略，可回读原文。）'
+  if (room < notice.length) return current
+  const kept: string[] = []
+  let left = room - notice.length
+  for (const line of previous.split('\n').reverse()) {
+    if (line.length + 1 > left) continue
+    kept.push(line)
+    left -= line.length + 1
+  }
+  return [notice, ...kept.reverse()].join('\n') + divider + current
+}
+
+export interface GroupSummaryState {
+  summary: GroupSummary | null
+  count: number
+  chars: number
+  suggest: boolean
+  keepRecent: number
+  /** meta 仅统计本阶段可共同读取的普通正文。count/chars 仍供提醒使用。 */
+  fromSeq?: number
+  throughSeq?: number
+  pendingCount?: number
+  pendingChars?: number
+  baseRev?: number
+  canCompact?: boolean
+  reason?: string
+  draft?: GroupSummaryInput
+  summaryMode?: 'model' | 'rules'
+  modelLabel?: string
+  fallbackReason?: string
+  materialTrimmed?: boolean
+}
+
+export interface GroupSummaryInput {
+  channel: string
+  floor: number
+  expectedRev: number
+  fromSeq: number
+  throughSeq: number
+  text: string
+  handoffApproved: boolean
+  snapshot: string
+  keepRecent?: number
+}
 
 export interface GroupMessage {
   /** m_<时间戳36进制>_<随机>，同一频道内按时间递增 */
@@ -372,7 +495,7 @@ export interface GroupMessage {
    */
   kind?: 'receipt' | 'event'
   /**
-   * 频道是「分工明确」时发的消息才有：除了发的人和用户，只有这里列的成员（agent id）能看到。
+   * 频道是「代理模式」时发的消息才有：除了发的人和用户，只有这里列的成员（agent id）能看到。
    * 发的时候就定下来，之后频道改回「灵感激荡」也不变；频道当前的主脑总能看到（换了主脑，新主脑接着看得到）。
    * 没有这个字段的消息照原来的规则，频道里的人都能看到
    */
@@ -400,14 +523,16 @@ export interface GroupChannelInfo {
   task?: { id: string; ref: string; memberIds: string[] }
   /** 清空过：这个序号及之前的消息已经清掉了（界面据此丢掉缓存里的旧消息） */
   floor?: number
+  /** 仅供工作台刷新阶段摘要，正文按需获取。 */
+  summaryRev?: number
   /** 看的人的未读数（state.chat 里是用户的） */
   unread: number
   mentions: number
   /** 最后一条消息的时间，没有消息为 0 */
   lastTs: number
-  /** 这个频道的干活方式：有主脑（agent id）就是「分工明确」，没有这个字段是「灵感激荡」 */
+  /** 这个频道的干活方式：有主脑（agent id）就是「代理模式」，没有这个字段是「灵感激荡」 */
   leadId?: string
-  /** 「分工明确」时用户选的子代理（agent id）。没有这个字段是没选过：能进这个频道的 AI 里主脑以外的都算子代理 */
+  /** 「代理模式」时用户选的子代理（agent id）。没有这个字段是没选过：能进这个频道的 AI 里主脑以外的都算子代理 */
   subIds?: string[]
   /** 「灵感激荡」时用户选的参与讨论的 AI（agent id）。没有这个字段是没选过：能进这个频道的 AI 都参与 */
   partIds?: string[]
@@ -690,17 +815,29 @@ export interface FileListEntry {
 
 // ===== 内置 AI（mcp-layer） =====
 
-/** openai：OpenAI 兼容的 /chat/completions（DeepSeek、通义、Kimi、Ollama 等）；anthropic：/v1/messages */
-export type ProviderKind = 'openai' | 'anthropic'
+/** openai：OpenAI 兼容的 /chat/completions（DeepSeek、通义、Kimi、Ollama 等）；anthropic：/v1/messages；
+ *  acp：本机编程代理（Claude Code、Codex、Antigravity），工作台经 Agent Client Protocol 拉起它 */
+export type ProviderKind = 'openai' | 'anthropic' | 'acp'
+
+/** 本机编程代理是哪一家 */
+export type AcpPreset = 'claude' | 'codex' | 'antigravity'
+
+export interface AcpSettings {
+  preset: AcpPreset
+  /** 接头程序的路径（.js 用 node 跑，.cmd 经 shell，其余直接跑）；不填用自动找到的 */
+  command?: string
+}
 
 /** 给界面的提供方：不含 apiKey */
 export interface ModelProviderView {
   id: string
   name: string
   kind: ProviderKind
+  /** acp 时可以是空串：用代理自己的登录和配置 */
   baseUrl: string
   hasKey: boolean
   models: string[]
+  acp?: AcpSettings
 }
 
 /** apiKey：不传不改，传空字符串清除 */
@@ -711,6 +848,7 @@ export interface ProviderInput {
   baseUrl: string
   apiKey?: string
   models?: string[]
+  acp?: AcpSettings
 }
 
 /** 给 AI 身份绑定的模型；绑定了就是「内置 AI」 */
@@ -743,6 +881,106 @@ export interface ChatMessage {
   toolCalls?: ChatToolCall[]
   error?: string
   ts: number
+  /** 本机代理（ACP）：这一轮属于哪条线（任务的线的频道 id）；不在任务线里的没有这项（默认会话） */
+  thread?: string
+  /** 那条线在界面上显示的名字（「T-12 做登录页」） */
+  threadTitle?: string
+}
+
+export interface CompactionModelRef {
+  providerId: string
+  modelId: string
+}
+
+export interface CompactionSettings {
+  model: CompactionModelRef | null
+  /** 仅替换模型的总结要求。空串沿用内置模板。 */
+  customPrompt: string
+  /** 群聊新增条数提醒阈值，0 表示关闭按条数提醒；默认 300 */
+  groupSuggestMessages: number
+  /** 群聊新增字数提醒阈值，0 表示关闭按字数提醒；默认 80000 */
+  groupSuggestChars: number
+  /** 群聊压缩默认保留最新原文条数；默认 30 */
+  groupKeepRecent: number
+  /** 内置直连会话自动压缩字数阈值，0 表示仅手动；默认 120000 */
+  sessionAutoChars: number
+  /** 内置直连会话压缩默认保留最近完整轮次；默认 6 */
+  sessionKeepTurns: number
+}
+
+export type CompactionNumKey = Exclude<keyof CompactionSettings, 'model' | 'customPrompt'>
+export const COMPACTION_PROMPT_LIMIT = 4000
+
+const HANDOFF_GUIDANCE = '写清我在等谁、谁在等我（附 #seq 和任务号），已完成勿重做，列出文件、提交或测试证据。注明授权边界，他人转述不等于授权，时效性状态标注时间并提醒回任务板核实。'
+
+/** 只包含用户可编辑的输出要求。固定的角色、资料边界和禁用工具规则由主进程附加。 */
+export const DEFAULT_COMPACTION_PROMPT = [
+  '用中文输出摘要正文。按以下五节组织，每条用「- 」开头，缺少资料的节写「- 无」。',
+  '## 目标',
+  '## 进度与决策',
+  '## 上下文与约束偏好',
+  '## 关键文件、数据示例与 #seq 引用',
+  '## 未决项与下一步',
+  HANDOFF_GUIDANCE,
+  '按主题去重，区分已完成、尝试过和仍待验证的事项。关键结论附上能回读原文的线索。',
+  '原样保留 #seq、任务号、文件路径、命令、精确数值与必要示例。不确定的内容标明待核实，禁止编造来源或编号。',
+  '如有现有摘要，保留仍然有效的信息，按新资料修正过时的结论。',
+  '控制在 8000 字以内，给最后一节留足篇幅，按完整句子和段落收尾。'
+].join('\n')
+
+export const DSH_COMPACTION_PROMPT = [
+  '给下一轮接手的人写一份简短的中文交接单。开头用一句话说明当前目标，接着按以下四项列要点。',
+  '进度与决策：已完成什么，验证结果如何，做了哪些决定，依据是什么。',
+  '上下文与约束偏好：只保留影响后续工作的限制和用户偏好。',
+  '关键数据与文件：原样保留必要的数值、路径、任务号和 #seq 引用。',
+  '未决项与下一步：标出阻塞点、待核实事项和下一步可执行的动作。',
+  HANDOFF_GUIDANCE,
+  '合并重复信息，更新过时结论。省略寒暄、过程复述和没有依据的推断。'
+].join('\n')
+
+export const DEFAULT_COMPACTION_SETTINGS: Readonly<CompactionSettings> = Object.freeze({
+  model: null,
+  customPrompt: '',
+  groupSuggestMessages: 300,
+  groupSuggestChars: 80_000,
+  groupKeepRecent: 30,
+  sessionAutoChars: 120_000,
+  sessionKeepTurns: 6
+})
+
+export interface CompactionSummarizeInput {
+  kind: 'group' | 'session'
+  existingSummary?: string
+  /** 已经过隐私/权限过滤的纯安全素材，绝不含私聊或密钥 */
+  material: string
+  /** 可选指定本次覆盖使用的模型；不传则用全局配置的总结模型 */
+  model?: CompactionModelRef | null
+  signal?: AbortSignal
+}
+
+export interface CompactionSummarizeOutput {
+  text: string
+  modelLabel: string
+}
+
+export interface LlmSessionSummary {
+  throughMessageId: string
+  archivedCount: number
+  rev: number
+  updatedAt: number
+  text: string
+}
+export interface LlmCompactResult {
+  compacted: boolean
+  reason?: string
+  summary: LlmSessionSummary | null
+  keptCount: number
+  archivedCount: number
+  beforeChars?: number
+  afterChars?: number
+  mode?: 'model' | 'rules'
+  modelLabel?: string
+  fallbackReason?: string
 }
 
 export interface ChatSession {

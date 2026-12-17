@@ -25,7 +25,7 @@ export const TOOL_GROUPS: { id: ToolGroup; label: string }[] = [
   { id: 'browser', label: '内置浏览器' }
 ]
 
-export const TOOL_CATALOG: ToolMeta[] = [
+export const TOOL_CATALOG = [
   { name: 'whoami', group: 'team', label: '查看自己的身份、职位和能用的工作区' },
   { name: 'team_list', group: 'team', label: '查看团队成员和在线状态' },
   { name: 'canvas_read', group: 'team', label: '看画布：AI 卡片、团队框、派活的线、便签' },
@@ -84,9 +84,11 @@ export const TOOL_CATALOG: ToolMeta[] = [
 
   { name: 'chat_send', group: 'chat', label: '在群聊里发消息、@ 成员或私聊' },
   { name: 'chat_read', group: 'chat', label: '读群聊消息' },
-  { name: 'chat_wait', group: 'chat', label: '等群聊新消息（最长 60 秒）' },
+  { name: 'chat_wait', group: 'chat', label: '等群聊新消息（常规最长 60 秒，长值守最长 8 分钟，Gemini 网页版限 45 秒）' },
   { name: 'chat_channels', group: 'chat', label: '查看能用的群聊频道和未读数' },
   { name: 'chat_image', group: 'chat', label: '查看群聊消息里的图片' },
+  { name: 'chat_create', group: 'chat', label: '新开群聊并拉人' },
+  { name: 'chat_members', group: 'chat', label: '给自己开的群加人、移人' },
 
   { name: 'task_list', group: 'task', label: '查看任务列表' },
   { name: 'task_get', group: 'task', label: '查看任务详情' },
@@ -106,10 +108,12 @@ export const TOOL_CATALOG: ToolMeta[] = [
   { name: 'browser_info', group: 'browser', label: '内置浏览器的现状和用法（CDP 地址、开着的标签）' },
   { name: 'browser_open', group: 'browser', label: '在右栏的内置浏览器里打开网页' },
   { name: 'browser_close', group: 'browser', label: '关掉内置浏览器里的一个标签' }
-]
+] as const satisfies readonly ToolMeta[]
+
+export type ToolName = (typeof TOOL_CATALOG)[number]['name']
 
 /** 全部工具名。接入的 AI 都能用全部工具，没有停用和白名单 */
 export const TOOL_NAMES: string[] = TOOL_CATALOG.map((t) => t.name)
 
 /** 改文件前会自动存检查点的工具 */
-export const CHECKPOINTED_TOOLS: ReadonlySet<string> = new Set(['write_file', 'edit_file', 'apply_patch', 'move', 'delete'])
+export const CHECKPOINTED_TOOLS: ReadonlySet<string> = new Set<ToolName>(['write_file', 'edit_file', 'apply_patch', 'move', 'delete'])

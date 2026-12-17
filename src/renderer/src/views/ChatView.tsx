@@ -1,6 +1,6 @@
-import { Bell, Bot, Brain, Check, ChevronRight, Eraser, Loader2, Plus, Send, Settings2, Square, X } from 'lucide-react'
+import { Archive, Bell, Bot, Brain, Check, ChevronDown, ChevronRight, Eraser, ListTodo, Loader2, Plus, RefreshCw, Send, Settings2, Square, X } from 'lucide-react'
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from 'react'
-import type { Agent, AgentModel, BridgeState, ChatMessage, ChatSession, ChatToolCall, ModelProviderView } from '../../../shared/api'
+import type { Agent, AgentModel, BridgeState, ChatMessage, ChatSession, ChatToolCall, LlmSessionSummary, ModelProviderView } from '../../../shared/api'
 import { TOOL_CATALOG } from '../../../shared/tools'
 import { isLocalUrl, useModelProviders } from '../components/ModelProviders'
 import { Avatar, Badge, Button, ConfirmButton, CopyButton, cx, EmptyState, IconButton, PanelHeader } from '../components/ui'
@@ -173,7 +173,7 @@ export function ChatList({ state, selected, onSelect }: { state: BridgeState; se
 
   return (
     <div className="flex h-full flex-col overflow-auto pb-4">
-      <PanelHeader title="内置 AI">
+      <PanelHeader title="内置 AI" info="内置 AI 用你的 API Key 直接调用模型（DeepSeek、通义千问、Kimi、Ollama 等）。它用和外部 AI 一样的工具读写工作区、记忆和任务，每一步都会出现在右侧的实时活动里。先在设置里添加一个提供方，再新建内置 AI。">
         <IconButton title="新建内置 AI" onClick={newBuiltin}>
           <Plus size={14} />
         </IconButton>
@@ -203,6 +203,7 @@ export function ChatList({ state, selected, onSelect }: { state: BridgeState; se
         return (
           <div
             key={a.id}
+            data-chat-agent={a.id}
             onClick={() => onSelect(a.id)}
             className={cx('mx-1.5 flex cursor-pointer items-center gap-2 rounded px-2 py-1.5 hover:bg-hover', selected === a.id && 'bg-accent/15')}
           >
@@ -279,6 +280,89 @@ export function ChatMain({ state, agentId }: { state: BridgeState; agentId?: str
   return <ChatPane key={agent.id} state={state} agent={agent} model={model} provider={providers?.find((p) => p.id === model.providerId)} providersLoaded={!!providers} />
 }
 
+/** 本机代理的模型清单在对话页也只自动拉一次（每个提供方） */
+const autoFetchedModels = new Set<string>()
+
+/** 对话页头部的模型选择：从提供方的模型清单里选，改了下一轮生效；旁边的按钮重新拉清单 */
+function ModelPicker({ agentId, model, provider }: { agentId: string; model: AgentModel; provider?: ModelProviderView }) {
+  const [busy, setBusy] = useState(false)
+  const [err, setErr] = useState('')
+  const isAcp = provider?.kind === 'acp'
+  const options = [...new Set([...(isAcp ? ['default'] : []), ...(provider?.models ?? []), model.model])].filter(Boolean)
+
+  async function pick(m: string) {
+    if (m === model.model) return
+    setErr('')
+    try {
+      await window.bridge.setAgentModel(agentId, { ...model, model: m })
+    } catch (e) {
+      setErr(errText(e))
+    }
+  }
+
+  async function refresh() {
+    if (!provider || busy) return
+    setBusy(true)
+    setErr('')
+    try {
+      const list = [...new Set(await window.bridge.fetchProviderModels(provider.id))]
+      if (!list.length) {
+        setErr(isAcp ? '代理没有报模型清单' : '接口没有返回模型')
+        return
+      }
+      const merged = [...list, ...provider.models.filter((m) => !list.includes(m))]
+      await window.bridge.saveProvider({ id: provider.id, name: provider.name, kind: provider.kind, baseUrl: provider.baseUrl, models: merged, ...(provider.acp ? { acp: provider.acp } : {}) })
+    } catch (e) {
+      setErr(errText(e))
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  // 本机代理还没有清单：打开对话时自动拉一次
+  useEffect(() => {
+    if (!provider || provider.kind !== 'acp' || provider.models.length || autoFetchedModels.has(provider.id)) return
+    autoFetchedModels.add(provider.id)
+    void refresh()
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [provider?.id, provider?.models.length])
+
+  return (
+    <span className="flex min-w-0 items-center gap-1">
+      <select
+        data-chat-model
+        value={model.model}
+        onChange={(e) => void pick(e.target.value)}
+        disabled={!provider}
+        title="换模型：下一轮生效（正在跑的这一轮用原来的跑完）"
+        className="h-6 max-w-56 min-w-0 cursor-pointer truncate rounded border border-line-soft bg-canvas px-1.5 font-mono text-xs text-muted outline-none hover:border-line focus:border-accent"
+      >
+        {options.map((m) => (
+          <option key={m} value={m}>
+            {m === 'default' && isAcp ? 'default（代理自己的默认）' : m}
+          </option>
+        ))}
+      </select>
+      {provider && (
+        <button
+          data-chat-model-refresh
+          onClick={() => void refresh()}
+          disabled={busy}
+          title={isAcp ? '从代理重新拉取模型清单（不发话、不花额度）' : '从接口重新拉取模型清单'}
+          className="shrink-0 cursor-pointer rounded p-1 text-faint hover:bg-hover hover:text-fg disabled:cursor-default"
+        >
+          <RefreshCw size={11} className={busy ? 'animate-spin' : ''} />
+        </button>
+      )}
+      {err && (
+        <span className="truncate text-[11px] text-bad" title={err}>
+          {err}
+        </span>
+      )}
+    </span>
+  )
+}
+
 const SUGGESTIONS = ['看看当前工作区里有什么，简单介绍一下这个项目', '列出还没完成的任务', '查一下共享记忆里记了什么']
 
 function ChatPane({
@@ -307,6 +391,50 @@ function ChatPane({
   const [text, setText] = useState(() => drafts.get(agent.id) ?? '')
   const [sending, setSending] = useState(false)
   const [actionError, setActionError] = useState('')
+  // 上下文压缩：摘要跟着 AI 记，压缩、清空后首条消息会变，一轮结束（可能自动压过）也重新拉
+  const [summaryOf, setSummaryOf] = useState<{ agentId: string; s: LlmSessionSummary | null } | null>(null)
+  const [compacting, setCompacting] = useState(false)
+  const [compactNote, setCompactNote] = useState('')
+  // 保留轮次跟设置走（sessionKeepTurns）；设置变了存储会发 changed('providers')
+  const [keepTurns, setKeepTurns] = useState(COMPACT_KEEP_TURNS)
+  useEffect(() => {
+    let alive = true
+    const load = () => {
+      window.bridge
+        .llmGetCompactionSettings()
+        .then((s) => {
+          if (alive) setKeepTurns(s.sessionKeepTurns)
+        })
+        .catch(() => {})
+    }
+    load()
+    const off = window.bridge.onChanged((kind) => {
+      if (kind === 'providers') load()
+    })
+    return () => {
+      alive = false
+      off()
+    }
+  }, [])
+  const firstId = messages[0]?.id
+  useEffect(() => {
+    let alive = true
+    window.bridge.llmGetSummary(agent.id).then(
+      (s) => {
+        if (alive) setSummaryOf({ agentId: agent.id, s })
+      },
+      () => {
+        if (alive) setSummaryOf({ agentId: agent.id, s: null })
+      }
+    )
+    return () => {
+      alive = false
+    }
+  }, [agent.id, firstId, running])
+  useEffect(() => {
+    setCompactNote('')
+  }, [agent.id])
+  const summary = summaryOf?.agentId === agent.id ? summaryOf.s : null
   useEffect(() => {
     if (text) drafts.set(agent.id, text)
     else drafts.delete(agent.id)
@@ -359,12 +487,59 @@ function ChatPane({
     }
   }
 
+  async function compact() {
+    if (isAcp) {
+      setCompactNote(COMPACT_REASONS.acp_remote_session)
+      return
+    }
+    setCompacting(true)
+    setActionError('')
+    setCompactNote('')
+    try {
+      const r = await window.bridge.llmCompactChat(agent.id)
+      if (r.compacted) {
+        const saved = Math.max(0, (r.beforeChars ?? 0) - (r.afterChars ?? 0))
+        const stats = `已归档 ${r.archivedCount.toLocaleString('en-US')} 条，省 ${saved.toLocaleString('en-US')} 字，保留最近 ${r.keptCount.toLocaleString('en-US')} 条原文`
+        const how =
+          r.mode === 'model'
+            ? `由 ${r.modelLabel || '总结模型'} 总结`
+            : r.fallbackReason
+              ? `本地规则（模型总结没成功，已回退：${r.fallbackReason}）`
+              : '本地规则'
+        setCompactNote(`${how}：${stats}`)
+        setSummaryOf({ agentId: agent.id, s: r.summary })
+      } else {
+        setCompactNote(
+          r.reason === 'not_enough_turns'
+            ? `轮次不够：比最近 ${keepTurns} 轮更早的对话才会被压缩`
+            : r.reason === 'summary_truncated' && r.fallbackReason
+              ? r.fallbackReason
+              : (COMPACT_REASONS[r.reason ?? ''] ?? `这次没有压缩（${r.reason || '原因未知'}）`)
+        )
+      }
+      await loadChat(agent.id, true)
+    } catch (e) {
+      setActionError(errText(e))
+    } finally {
+      setCompacting(false)
+    }
+  }
+
   const role = state.roles.find((r) => r.id === agent.roleId)
   const providerName = provider?.name ?? (providersLoaded ? '提供方已删除' : '')
   const meta = [providerName, role ? `职位：${role.name}` : '', workspaceText(state, agent)].filter(Boolean)
-  const missingKey = provider && !provider.hasKey && !isLocalUrl(provider.baseUrl)
+  // 本机代理用它自己的登录，不要 API Key
+  const missingKey = provider && provider.kind !== 'acp' && !provider.hasKey && !isLocalUrl(provider.baseUrl)
   const sessionError = session?.status === 'error' && session.error && !messages.some((m) => m.error === session.error) ? session.error : ''
   const usage = session?.usage && (session.usage.input || session.usage.output) ? session.usage : undefined
+  // 本机代理按远端会话续接，本地压缩缩不了远端
+  const isAcp = provider?.kind === 'acp'
+  const userTurns = messages.reduce((n, m) => n + (m.role === 'user' ? 1 : 0), 0)
+  const compactTitle = isAcp
+    ? COMPACT_REASONS.acp_remote_session
+    : userTurns <= keepTurns
+      ? `超过 ${keepTurns} 轮才有可压的内容（现在 ${userTurns} 轮）`
+      : `把最近 ${keepTurns} 轮之前的对话归档成摘要，原文可在摘要卡片里翻看`
 
   return (
     <div className="flex h-full min-h-0 flex-col">
@@ -373,7 +548,7 @@ function ChatPane({
         <div className="min-w-0 flex-1">
           <div className="flex items-center gap-2">
             <span className="truncate text-[13px] font-medium">{agent.name}</span>
-            <span className="truncate font-mono text-xs text-muted">{model.model}</span>
+            <ModelPicker agentId={agent.id} model={model} provider={provider} />
             {running && (
               <Badge color="#58a6ff">
                 <Loader2 size={10} className="animate-spin" /> 运行中
@@ -387,11 +562,26 @@ function ChatPane({
           <Settings2 size={12} /> 设置
         </Button>
         {messages.length > 0 && (
+          // 禁用的按钮收不到鼠标事件，说明挂在外层
+          <span title={compactTitle} className="inline-flex">
+            <Button
+              size="sm"
+              variant="ghost"
+              disabled={running || sending || compacting || (!isAcp && userTurns <= keepTurns)}
+              onClick={() => void compact()}
+            >
+              {compacting ? <Loader2 size={12} className="animate-spin" /> : <Archive size={12} />} 压缩上下文
+            </Button>
+          </span>
+        )}
+        {messages.length > 0 && (
           <ConfirmButton
             confirmText="确认清空？"
             onConfirm={() =>
               void act(async () => {
                 await window.bridge.clearChat(agent.id)
+                setCompactNote('')
+                setSummaryOf({ agentId: agent.id, s: null })
                 await loadChat(agent.id, true)
               })
             }
@@ -423,6 +613,18 @@ function ChatPane({
               {state.paused && <div className="rounded-md border border-warn/40 bg-warn/10 px-3 py-2 text-xs text-warn">所有 AI 已停下，恢复前它调用工具会被拒绝。</div>}
             </div>
           )}
+
+          {compactNote && (
+            <div className="flex items-center gap-2 rounded-md border border-line-soft bg-panel px-3 py-2 text-xs text-muted">
+              <Archive size={12} className="shrink-0" />
+              <span className="flex-1">{compactNote}</span>
+              <button onClick={() => setCompactNote('')} className="cursor-pointer text-faint hover:text-fg" title="关闭">
+                <X size={12} />
+              </button>
+            </div>
+          )}
+
+          {session && summary && <SummaryCard key={`${agent.id}:${summary.rev}`} agent={agent} summary={summary} />}
 
           {!session && (loadError ? <ErrorBox>读取对话失败：{loadError}</ErrorBox> : <Busy>加载对话…</Busy>)}
 
@@ -515,23 +717,123 @@ function ChatPane({
 
 // ========== 消息 ==========
 
+/** 本机代理按任务线分会话：这一轮属于哪条线（默认会话不标） */
+function ThreadTag({ m }: { m: ChatMessage }) {
+  if (!m.thread) return null
+  return (
+    <div data-chat-thread={m.thread} title={`这一轮在「${m.threadTitle ?? m.thread}」这条任务线自己的会话里，和别的线互不串`} className="mb-1 flex items-center gap-1 text-[11px] text-faint">
+      <ListTodo size={11} className="shrink-0" />
+      <span className="truncate">任务线：{m.threadTitle ?? m.thread}</span>
+    </div>
+  )
+}
+
+// ========== 上下文压缩 ==========
+
+/** 设置还没读到时的默认保留轮次（和 core/llm/runner.ts 的 KEEP_TURNS、DEFAULT_COMPACTION_SETTINGS.sessionKeepTurns 一致） */
+const COMPACT_KEEP_TURNS = 6
+/** 摘要卡片里一次翻看多少条归档原文 */
+const ARCHIVE_PAGE = 200
+
+const COMPACT_REASONS: Record<string, string> = {
+  acp_remote_session: '本机代理按远端会话续接，本地压缩缩不了远端上下文，这里不适用',
+  running: '它还在回复，等这一轮做完再压缩',
+  not_enough_turns: '轮次不够：比保留的最近几轮更早的对话才会被压缩',
+  not_shorter: '摘要未能缩短上下文，已保留原对话和已有摘要。',
+  summary_truncated: '模型总结未完成，已保留原对话和已有摘要。可改用本地规则或切换模型。',
+  compacting: '正在压缩上下文，稍等一下',
+  cancelled: '压缩已取消（停止、清空或对话有了变化），原消息一条没动',
+  archive_failed: '归档写盘失败，原消息一条没动，稍后再试',
+  agent_gone: '这个 AI 已被吊销',
+  unavailable: '内置模型服务还没就绪，稍后再试'
+}
+
+function fullTime(ts: number): string {
+  return ts > 0 ? new Date(ts).toLocaleString('zh-CN', { hour12: false }) : ''
+}
+
+/** 阶段压缩摘要：默认折叠；展开后可再翻看归档的原文（只读） */
+function SummaryCard({ agent, summary }: { agent: Agent; summary: LlmSessionSummary }) {
+  const [open, setOpen] = useState(false)
+  const [archived, setArchived] = useState<ChatMessage[] | null>(null)
+  const [showArchived, setShowArchived] = useState(false)
+  const [loadingArchived, setLoadingArchived] = useState(false)
+  const [archiveError, setArchiveError] = useState('')
+  const when = fullTime(summary.updatedAt)
+
+  async function toggleArchived() {
+    if (showArchived) {
+      setShowArchived(false)
+      return
+    }
+    setShowArchived(true)
+    if (archived || loadingArchived) return
+    setLoadingArchived(true)
+    setArchiveError('')
+    try {
+      setArchived(await window.bridge.llmGetArchived(agent.id, ARCHIVE_PAGE))
+    } catch (e) {
+      setArchiveError(errText(e))
+    } finally {
+      setLoadingArchived(false)
+    }
+  }
+
+  return (
+    <div className="rounded-md border border-line-soft bg-panel text-xs">
+      <button onClick={() => setOpen((v) => !v)} className="flex w-full cursor-pointer items-center gap-2 px-3 py-2 text-left text-muted hover:text-fg">
+        {open ? <ChevronDown size={12} className="shrink-0" /> : <ChevronRight size={12} className="shrink-0" />}
+        <Archive size={12} className="shrink-0" />
+        <span className="flex-1">阶段压缩摘要</span>
+        <span className="text-faint">{[`已归档 ${summary.archivedCount.toLocaleString('en-US')} 条`, `第 ${summary.rev} 版`, when].filter(Boolean).join(' · ')}</span>
+      </button>
+      {open && (
+        <div className="space-y-2 border-t border-line-soft px-3 py-2">
+          <div className="text-[11px] text-faint">更早的对话已归档，下面是按规则提炼的摘要，作为历史资料随上下文发给模型。</div>
+          <div className="selectable leading-relaxed break-words whitespace-pre-wrap text-muted">{summary.text}</div>
+          <Button size="sm" variant="ghost" onClick={() => void toggleArchived()}>
+            {loadingArchived ? <Loader2 size={12} className="animate-spin" /> : showArchived ? <ChevronDown size={12} /> : <ChevronRight size={12} />}{' '}
+            {showArchived ? '收起归档原文' : '查看更早的归档原文'}
+          </Button>
+          {showArchived && archiveError && <div className="text-bad">读取归档失败：{archiveError}</div>}
+          {showArchived && archived && (
+            <div className="space-y-4 border-l-2 border-line-soft pt-1 pl-3 opacity-80">
+              {archived.length === 0 && <div className="text-faint">归档里没有可显示的原文。</div>}
+              {archived.length >= ARCHIVE_PAGE && summary.archivedCount > archived.length && (
+                <div className="text-faint">只显示最近 {ARCHIVE_PAGE} 条归档原文。</div>
+              )}
+              {archived.map((m) => (m.role === 'user' ? <UserMessage key={m.id} m={m} /> : <AssistantMessage key={m.id} agent={agent} m={m} live={false} />))}
+            </div>
+          )}
+        </div>
+      )}
+    </div>
+  )
+}
+
 function UserMessage({ m }: { m: ChatMessage }) {
   // 自动接活时 runner 代发的通知
   if (m.content.startsWith(NOTICE_PREFIX)) {
     return (
-      <div className="flex items-start gap-2 rounded-md border border-line-soft bg-panel px-3 py-2" title={clockTime(m.ts)}>
-        <Bell size={13} className="mt-0.5 shrink-0 text-warn" />
-        <div className="selectable min-w-0 flex-1 text-xs leading-relaxed break-words whitespace-pre-wrap text-muted">{m.content}</div>
+      <div>
+        <ThreadTag m={m} />
+        <div className="flex items-start gap-2 rounded-md border border-line-soft bg-panel px-3 py-2" title={clockTime(m.ts)}>
+          <Bell size={13} className="mt-0.5 shrink-0 text-warn" />
+          <div className="selectable min-w-0 flex-1 text-xs leading-relaxed break-words whitespace-pre-wrap text-muted">{m.content}</div>
+        </div>
       </div>
     )
   }
   return (
-    <div className="flex justify-end">
-      <div
-        title={clockTime(m.ts)}
-        className="selectable max-w-[85%] rounded-lg rounded-br-sm border border-line-soft bg-raised px-3 py-2 text-[13px] leading-relaxed break-words whitespace-pre-wrap text-fg"
-      >
-        {m.content}
+    <div>
+      <ThreadTag m={m} />
+      <div className="flex justify-end">
+        <div
+          title={clockTime(m.ts)}
+          className="selectable max-w-[85%] rounded-lg rounded-br-sm border border-line-soft bg-raised px-3 py-2 text-[13px] leading-relaxed break-words whitespace-pre-wrap text-fg"
+        >
+          {m.content}
+        </div>
       </div>
     </div>
   )
@@ -591,7 +893,7 @@ function Reasoning({ text, live }: { text: string; live: boolean }) {
   )
 }
 
-const TOOL_META = new Map(TOOL_CATALOG.map((t) => [t.name, t.label]))
+const TOOL_META = new Map<string, string>(TOOL_CATALOG.map((t) => [t.name, t.label]))
 
 function ToolCard({ call }: { call: ChatToolCall }) {
   const [open, setOpen] = useState(false)

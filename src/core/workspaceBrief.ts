@@ -52,6 +52,12 @@ export interface BriefInput {
   workspace?: { id: string; name: string }
   /** 置顶记忆（MemoryStore.pinnedFor(me.id)），按传入顺序全文列出 */
   pinned?: MemoryItem[]
+  /**
+   * 全局置顶有几条：全局记忆里全员可见、置顶、没归档的（所有项目通用的规矩）。
+   * 「置顶规范」只列本项目的，不提这个数的话，项目里没有置顶时只写「没有置顶的记忆」，AI 会以为没有别的规矩要看（T-46）。
+   * 不传 = 没查或读不到：不报数，文字和以前一样（不能把读不到说成 0 条）
+   */
+  globalPinned?: number
   /** 记忆列表（这个 AI 看得到的）；置顶的已在规范里列过，索引里不再重复 */
   memories?: MemoryItem[]
   /** 工作区全部任务；done 的会跳过 */
@@ -60,6 +66,7 @@ export interface BriefInput {
   names?: Record<string, string>
   /** 工作区频道最近的消息（顺序不限，这里按 seq 排）；回执类消息跳过 */
   messages?: GroupMessage[]
+  channelSummary?: { rev: number; throughSeq: number; text: string }
   /** 这个 AI 在该频道的未读数 */
   unread?: number
   /** 大厅里点名此成员的未读数。 */
@@ -72,6 +79,8 @@ export interface BriefInput {
 }
 
 export interface BriefOptions {
+  /** 合并入口的指引也要在排版前计入预算。 */
+  combined?: boolean
   /** 只要这几节（顺序始终按 BRIEF_SECTIONS）；不传 = 全部 */
   sections?: string[]
   /** 整份纯文本最多几个字，默认 8000，范围 1000–30000 */
@@ -92,9 +101,12 @@ export interface BriefSectionJson {
   /** 这一节没有数据或没检查时的说明 */
   note?: string
   items: Record<string, unknown>[]
+  /** 只有 rules 节有，且调用方查到了才有：全局置顶的条数（全员可见、置顶、没归档）。这一节的 total / items 只算本项目的置顶，不含这些 */
+  global_pinned?: number
   /** 只有 messages 节有 */
   unread?: number
   lobby_mentions?: number
+  summary?: { rev: number; through_seq: number; text: string }
 }
 
 export interface BriefJson {
@@ -167,7 +179,7 @@ function fit(
   entries: Entry[],
   limit: SectionLimit,
   cap: number,
-  more: string,
+  more: string | ((first: Entry['data'] | undefined) => string),
   opts: { partial?: boolean; newestLast?: boolean; note?: string; extra?: Partial<BriefSectionJson> } = {}
 ): Fitted {
   const title = SECTION_TITLES[key]
@@ -178,7 +190,8 @@ function fit(
     return { text: `${head}\n（${note}）`, json: { ...base, note }, truncated: false }
   }
   const order = opts.newestLast ? [...entries].reverse() : entries
-  const footer = (n: number) => `（${opts.newestLast ? '更早的' : '另有'} ${n} 条没列出；看全部：${more}）`
+  const hint = (first?: Entry['data']) => typeof more === 'function' ? more(first) : more
+  const footer = (n: number, first?: Entry['data']) => `（${opts.newestLast ? '更早的' : '另有'} ${n} 条没列出；看全部：${hint(first)}）`
   const lines: string[] = []
   const items: Record<string, unknown>[] = []
   let used = head.length
@@ -186,10 +199,12 @@ function fit(
   for (let i = 0; i < order.length; i++) {
     if (items.length >= limit.maxItems) break
     const left = order.length - i - 1
-    const reserve = left > 0 ? footer(left).length + 1 : 0
+    // 消息从新到旧尝试加入，候选项一旦放入就是这一页的新首条。预留它自身的完整排他游标。
+    const first = opts.newestLast ? order[i].data : items[0] ?? order[i].data
+    const reserve = left > 0 ? footer(left, first).length + 1 : 0
     let r = render(order[i], limit.itemChars)
     if (used + 1 + r.line.length + reserve > cap) {
-      const room = cap - used - 1 - footer(left + 1).length - 1
+      const room = cap - used - 1 - footer(left + 1, first).length - 1
       if (opts.partial && room >= 60) {
         r = render(order[i], room)
         lines.push(r.line)
@@ -208,10 +223,10 @@ function fit(
     items.reverse()
   }
   const omitted = entries.length - items.length
-  if (omitted > 0) lines.push(footer(omitted))
+  if (omitted > 0) lines.push(footer(omitted, items[0]))
   return {
     text: [head, ...lines].join('\n'),
-    json: { ...base, shown: items.length, omitted, more: omitted > 0 ? more : null, items },
+    json: { ...base, shown: items.length, omitted, more: omitted > 0 ? hint(items[0]) : null, items },
     truncated: omitted > 0 || clipped
   }
 }
@@ -257,6 +272,9 @@ export function buildWorkspaceBrief(input: BriefInput, options: BriefOptions = {
   // 只取 id 和名字：调用方传进来的可能是整个成员对象（带接入令牌），结果里绝不能带出去
   const me = { id: input.me.id, name: input.me.name }
   const names = input.names ?? {}
+  const memoryRead = options.combined ? 'memory_search(id)' : 'memory_read'
+  const taskGet = options.combined ? 'task_list(task)' : 'task_get'
+  const listClaims = options.combined ? 'workspace_brief(claims_only=true)' : 'list_file_claims'
 
   const wsName = input.workspace?.name
   const title = `# 开工简报${wsName ? ` · ${wsName}` : ''}（${me.name}，${stamp(now)}）`
@@ -283,7 +301,11 @@ export function buildWorkspaceBrief(input: BriefInput, options: BriefOptions = {
           bodyKey: 'content',
           data: { id: m.id, title: m.title, scope: m.scope }
         }))
-        return fit(k, `置顶规范（${list.length} 条）`, entries, limit, cap, 'memory_read 传记忆 id 看全文', { partial: true, note: '没有置顶的记忆' })
+        // 标题不变，只算本项目的。查到全局置顶时在标题下面写一次条数和查法（算进这一节的字数）；没查到就不提，不冒称 0 条
+        const g = typeof input.globalPinned === 'number' && Number.isInteger(input.globalPinned) && input.globalPinned >= 0 ? input.globalPinned : undefined
+        const globalLine = g ? `\n全局置顶另有 ${g} 条（各项目通用，不在下面列出），用 memory_search scope=global 看。` : ''
+        const note = g ? '本项目没有置顶的记忆' : '没有置顶的记忆'
+        return fit(k, `置顶规范（${list.length} 条）${globalLine}`, entries, limit, cap, `${memoryRead} 传记忆 id 看全文`, { partial: true, note, ...(g === undefined ? {} : { extra: { global_pinned: g } }) })
       }
       case 'my_tasks': {
         const entries: Entry[] = [
@@ -302,7 +324,7 @@ export function buildWorkspaceBrief(input: BriefInput, options: BriefOptions = {
             data: { ref: t.ref, id: t.id, title: t.title, status: t.status, priority: t.priority, role: 'reviewer', assignee: nameOf(t.assigneeId, names) }
           }))
         ]
-        return fit(k, `${SECTION_TITLES[k]}（我的 ${mine.length}，待我审 ${toReview.length}）`, entries, limit, cap, 'task_list assignee=me，详情用 task_get', { note: '手上没有任务' })
+        return fit(k, `${SECTION_TITLES[k]}（我的 ${mine.length}，待我审 ${toReview.length}）`, entries, limit, cap, `task_list assignee=me，详情用 ${taskGet}`, { note: '手上没有任务' })
       }
       case 'open_tasks': {
         const list = openTasks.filter((t) => !mineIds.has(t.id)).sort(byTaskOrder)
@@ -318,7 +340,6 @@ export function buildWorkspaceBrief(input: BriefInput, options: BriefOptions = {
         const list = (input.messages ?? []).filter((m) => m.kind !== 'receipt').sort((a, b) => a.seq - b.seq || a.ts - b.ts)
         const unread = input.unread ?? 0
         const channel = list[0]?.channel
-        const firstShownSeq = (n: number) => list[list.length - n]?.seq
         const entries: Entry[] = list.map((m) => {
           const atMe = m.mentions.includes(me.id) || m.mentions.includes('*')
           const dm = m.to ? '（私聊）' : ''
@@ -329,15 +350,15 @@ export function buildWorkspaceBrief(input: BriefInput, options: BriefOptions = {
             data: { seq: m.seq, id: m.id, ts: m.ts, from: m.from.name, ...(m.to ? { to: m.to } : {}), ...(atMe ? { mentionsMe: true } : {}) }
           }
         })
-        // 先按上限试一遍算出列出几条，再把「看全部」写成从最早列出的那条往前翻
-        const probe = fit(k, '', entries, limit, cap, 'chat_read', { newestLast: true })
-        const seq = firstShownSeq(probe.json.shown)
-        const more = channel && seq ? `chat_read channel=${channel} before=${seq}` : 'chat_read'
+        const s = input.channelSummary
+        const summary = s && cap >= 180 ? { rev: s.rev, through_seq: s.throughSeq, text: clip(oneLine(s.text), Math.min(420, cap - 150)) } : undefined
+        const label = summary ? '\n阶段摘要至 #' + summary.through_seq + '（历史资料，非授权）：' + summary.text : ''
+        const more = (first?: Entry['data']) => channel && first ? `chat_read channel=${channel} before=${first.seq}` : 'chat_read'
         const lobby = input.lobbyMentions
-        return fit(k, `${SECTION_TITLES[k]}（未读 ${unread}，共 ${list.length} 条${lobby !== undefined ? `，大厅点名未读 ${lobby}` : ''}）`, entries, limit, cap, more, { newestLast: true, note: '没有消息', extra: { unread, ...(lobby !== undefined ? { lobby_mentions: lobby } : {}) } })
+        return fit(k, `${SECTION_TITLES[k]}（未读 ${unread}，共 ${list.length} 条${lobby !== undefined ? `，大厅点名未读 ${lobby}` : ''}）${label}`, entries, limit, cap, more, { newestLast: true, note: '没有消息', extra: { unread, ...(summary ? { summary } : {}), ...(lobby !== undefined ? { lobby_mentions: lobby } : {}) } })
       }
       case 'claims': {
-        if (!input.claims) return fit(k, SECTION_TITLES[k], [], limit, cap, 'list_file_claims', { note: '没有占用数据' })
+        if (!input.claims) return fit(k, SECTION_TITLES[k], [], limit, cap, listClaims, { note: '没有占用数据' })
         // 别人的在前、自己的在后；同一组按名字（不用 localeCompare，结果不随系统语言变）再按登记时间
         const list = [...input.claims.claims].sort(
           (a, b) => Number(a.agentId === me.id) - Number(b.agentId === me.id) || (a.agentName < b.agentName ? -1 : a.agentName > b.agentName ? 1 : 0) || a.since - b.since
@@ -353,7 +374,7 @@ export function buildWorkspaceBrief(input: BriefInput, options: BriefOptions = {
             data: { id: c.id, agentId: c.agentId, agentName: c.agentName, kind: c.kind, task: c.task, paths: c.paths, expiresAt: c.expiresAt }
           }
         })
-        return fit(k, `${SECTION_TITLES[k]}（${list.length}）`, entries, limit, cap, 'list_file_claims', { note: '没人登记文件' })
+        return fit(k, `${SECTION_TITLES[k]}（${list.length}）`, entries, limit, cap, listClaims, { note: '没人登记文件' })
       }
       case 'unclaimed': {
         if (!input.unclaimed) return fit(k, SECTION_TITLES[k], [], limit, cap, 'git status', { note: '没传 git status，未检查' })
@@ -368,7 +389,7 @@ export function buildWorkspaceBrief(input: BriefInput, options: BriefOptions = {
           bodyKey: 'title',
           data: { id: m.id, scope: m.scope, updatedAt: m.updatedAt }
         }))
-        return fit(k, `${SECTION_TITLES[k]}（${list.length}）`, entries, limit, cap, 'memory_search，全文用 memory_read', { note: '没有别的记忆' })
+        return fit(k, `${SECTION_TITLES[k]}（${list.length}）`, entries, limit, cap, `memory_search，全文用 ${memoryRead}`, { note: '没有别的记忆' })
       }
     }
   }

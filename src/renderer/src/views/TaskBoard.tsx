@@ -80,7 +80,7 @@ export function TaskBoard({ state, tasks, workspaceId }: { state: BridgeState; t
   const drop = async (e: DragEvent, status: TaskStatus) => {
     e.preventDefault()
     setOver(null)
-    const id = e.dataTransfer.getData('text/x-task-id') || dragId
+    const id = e.dataTransfer.getData('text/x-tafixture_key_id') || dragId
     setDragId(null)
     const t = tasks.find((x) => x.id === id)
     if (!t || t.status === status) return
@@ -134,7 +134,7 @@ export function TaskBoard({ state, tasks, workspaceId }: { state: BridgeState; t
                       key={t.id}
                       draggable
                       onDragStart={(e) => {
-                        e.dataTransfer.setData('text/x-task-id', t.id)
+                        e.dataTransfer.setData('text/x-tafixture_key_id', t.id)
                         e.dataTransfer.effectAllowed = 'move'
                         setDragId(t.id)
                       }}

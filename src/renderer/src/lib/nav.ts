@@ -75,6 +75,15 @@ export function useNav(): NavTarget {
   return useSyncExternalStore(subscribe, getNav, getNav)
 }
 
+/**
+ * 主进程发来的跳转请求（app:navigate，点了桌面通知）要跳到哪：分区不认识就不跳，id 原样带上、不拆不改。
+ * 画布的 id 是「事情所在的项目 id:AI id」，由画布页自己按 AI 找卡片（见 lib/canvasTarget.ts）
+ */
+export function navFromRequest(t: { section: string; id?: string } | undefined | null): NavTarget | undefined {
+  if (!t || !SECTIONS.includes(t.section as Section)) return undefined
+  return { section: t.section as Section, ...(t.id ? { id: t.id } : {}) }
+}
+
 /** 非 React 代码里读当前导航 */
 export function getNav(): NavTarget {
   return snapshot

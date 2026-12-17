@@ -24,7 +24,7 @@ const oneLine = (s: string, max: number): string => {
 
 /**
  * 比较目录用的写法：/ 分隔、去掉结尾的 /、Git Bash 的 /d/xxx 当成 d:/xxx、不分大小写。
- * 同一个目录在 cd /d/Projects/x、D:\Projects\x、D:/Projects/x 里写法不一样，要认成一个
+ * 同一个目录在 cd /d/AProgram/x、D:\AProgram\x、D:/AProgram/x 里写法不一样，要认成一个
  */
 export function dirKey(dir: string): string {
   let s = dir.trim().replace(/\\/g, '/').replace(/\/+$/, '')
@@ -56,7 +56,7 @@ export function recentDirs(dirs: (string | undefined | null)[], max = NUDGE_MAX_
 /** dirs 里没在这段文字中出现过的（按 dirKey 比，正文里的路径也先换成同样的写法） */
 export function dirsMissingFrom(text: string, dirs: string[]): string[] {
   const flat = text.replace(/\\/g, '/').replace(/(^|[\s`'"(（：:，,])\/([a-zA-Z])\//g, '$1$2:/').toLowerCase()
-  // 后面紧跟着字母数字、-、_ 的不算（D:/Projects/app 不能因为正文里有 D:/Projects/app-wt-xxx 就算写了）
+  // 后面紧跟着字母数字、-、_ 的不算（D:/AProgram/MCP 不能因为正文里有 D:/AProgram/MCP-wt-xxx 就算写了）
   const has = (key: string): boolean => {
     for (let i = flat.indexOf(key); i >= 0; i = flat.indexOf(key, i + 1)) {
       if (!/[\w-]/.test(flat.charAt(i + key.length))) return true

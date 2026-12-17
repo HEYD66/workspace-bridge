@@ -27,11 +27,12 @@ import {
 import { useEffect, useRef, useState, type KeyboardEvent, type MouseEvent, type ReactNode } from 'react'
 import type { BridgeState, GroupChannelInfo, TaskItem } from '../../../core/types'
 import { useContextMenu, type MenuEntry } from '../components/ContextMenu'
-import { Avatar, cx, IconButton, PanelHeader } from '../components/ui'
+import { Avatar, cx, IconButton } from '../components/ui'
 import { focusNewChat } from '../lib/newChat'
 import { errText, STATUS_META, timeAgo } from '../lib/format'
 import { addWorkspaceFlow } from '../lib/workspaceDialog'
-import { channelLabel, LOBBY, modeLine, newThread, taskThreadOf } from '../lib/groupChat'
+import { channelLabel, channelWorkspaceId, LOBBY, modeLine, newThread, taskThreadOf } from '../lib/groupChat'
+import { openNewGroupChat } from '../lib/groupChatDialog'
 import {
   allChats,
   projectRows,
@@ -84,7 +85,7 @@ function Row({
 }) {
   return (
     <div
-      title={tip}
+      title={indent && sub && !selected && !bold ? [tip, sub].filter(Boolean).join('\n') : tip}
       onClick={onClick}
       onContextMenu={onContextMenu}
       onMouseEnter={onHover ? (e) => onHover(e.currentTarget) : undefined}
@@ -94,7 +95,7 @@ function Row({
       <span className="flex w-4 shrink-0 justify-center text-muted">{icon}</span>
       <div className="min-w-0 flex-1">
         <div className={cx('truncate text-[13px]', bold && 'font-semibold')}>{title}</div>
-        {sub && <div className="truncate text-[11px] text-muted">{sub}</div>}
+        {sub && (!indent || selected || bold) && <div className="truncate text-[11px] text-muted">{sub}</div>}
       </div>
       {onContextMenu && more && (
         // 平时不显示，只在手机版外壳里显示（index.css 的 [data-row-more]）
@@ -151,8 +152,6 @@ export function ProjectsPanel({
   const [error, setError] = useState('')
   /** 正在给哪个项目建任务 */
   const [creating, setCreating] = useState<string>()
-  /** 正在给哪个项目开会话 */
-  const [chatting, setChatting] = useState<string>()
   /** 正在改名的会话或主群聊（频道 id） */
   const [renaming, setRenaming] = useState<string>()
   /** 归档的会话也列出来的项目 */
@@ -191,21 +190,20 @@ export function ProjectsPanel({
   }
   const startCreate = (wsId: string) => {
     setExpanded(wsId, true)
-    setChatting(undefined)
     setCreating(wsId)
   }
+  /**
+   * 新建群聊：弹窗里起名、勾参与的 AI（lib/groupChatDialog）。
+   * 默认勾的照「当前群」来：正在看这个项目里的哪个群就照哪个，不然照项目的主群聊
+   */
   const startChat = (wsId: string) => {
     setExpanded(wsId, true)
     setCreating(undefined)
-    setChatting(wsId)
+    const base = selected?.kind === 'channel' && channelWorkspaceId(selected.channel) === wsId ? selected.channel : undefined
+    const onCreated = (id: string) => onSelect({ kind: 'channel', channel: id })
+    // 弹窗没挂上（不该发生）时照旧直接建一个，名字由主进程起
+    if (!openNewGroupChat({ workspaceId: wsId, base, onCreated })) run(async () => onCreated(await newThread(wsId)))
   }
-  /** 标题留空由主进程起名（新会话 月-日 时:分） */
-  const createChat = (wsId: string, title: string) =>
-    run(async () => {
-      const id = await newThread(wsId, title || undefined)
-      setChatting(undefined)
-      onSelect({ kind: 'channel', channel: id })
-    })
   const rename = (channel: string, title: string) =>
     run(async () => {
       await window.bridge.renameGroupChatThread(channel, title)
@@ -231,7 +229,7 @@ export function ProjectsPanel({
   /** 改名用的输入框：会话必须有标题；主群聊留空是恢复叫「群聊」 */
   const renameInput = (c: GroupChannelInfo) =>
     c.thread ? (
-      <InlineInput key={c.id} label="会话的标题" placeholder="会话标题，回车保存，Esc 取消" initial={c.thread.title} onCancel={() => setRenaming(undefined)} onSubmit={(t) => rename(c.id, t)} />
+      <InlineInput key={c.id} label="群聊的名字" placeholder="群聊名字，回车保存，Esc 取消" initial={c.thread.title} onCancel={() => setRenaming(undefined)} onSubmit={(t) => rename(c.id, t)} />
     ) : (
       <InlineInput key={c.id} label="群聊的名字" placeholder="给这个群聊起个名字，回车保存；留空恢复叫「群聊」" initial={c.title} allowEmpty onCancel={() => setRenaming(undefined)} onSubmit={(t) => rename(c.id, t)} />
     )
@@ -240,13 +238,13 @@ export function ProjectsPanel({
   const threadMenu = (c: GroupChannelInfo): MenuEntry[] => {
     const del: MenuEntry = {
       id: 'delete',
-      label: '删除会话',
+      label: '删除群聊',
       icon: <Trash2 size={13} />,
       danger: true,
       confirm: '里面的消息一起删掉，再点一次确认',
       run: () => run(() => window.bridge.deleteGroupChannel(c.id))
     }
-    if (c.thread?.archived) return [{ id: 'restore', label: '恢复会话', icon: <ArchiveRestore size={13} />, run: () => run(() => window.bridge.archiveGroupChatThread(c.id, false)) }, '-', del]
+    if (c.thread?.archived) return [{ id: 'restore', label: '恢复群聊', icon: <ArchiveRestore size={13} />, run: () => run(() => window.bridge.archiveGroupChatThread(c.id, false)) }, '-', del]
     return [
       { id: 'rename', label: '改名', icon: <Pencil size={13} />, run: () => later(() => startRename(c)) },
       { id: 'archive', label: '归档（AI 不再看到，消息留着）', icon: <Archive size={13} />, run: () => run(() => window.bridge.archiveGroupChatThread(c.id, true)) },
@@ -289,7 +287,7 @@ export function ProjectsPanel({
       ? { id: 'unpin', label: '取消置顶', icon: <PinOff size={13} />, run: () => setPinned(p.ws.id, false) }
       : { id: 'pin', label: '置顶', icon: <Pin size={13} />, run: () => setPinned(p.ws.id, true) },
     '-',
-    { id: 'new-chat', label: '新会话', icon: <MessageSquarePlus size={13} />, run: () => later(() => startChat(p.ws.id)) },
+    { id: 'new-chat', label: '新建群聊', icon: <MessageSquarePlus size={13} />, run: () => later(() => startChat(p.ws.id)) },
     { id: 'new', label: '新任务', icon: <SquarePen size={13} />, run: () => later(() => startCreate(p.ws.id)) },
     { id: 'chat', label: '打开群聊', icon: <Users size={13} />, run: () => onSelect({ kind: 'channel', channel: p.channel?.id ?? `ws:${p.ws.id}` }) },
     '-',
@@ -305,10 +303,10 @@ export function ProjectsPanel({
     '-',
     {
       id: 'archive-all',
-      label: '归档全部会话',
+      label: '归档全部群聊',
       icon: <Archive size={13} />,
-      disabled: p.threads.length ? false : '这个项目里没有另开的会话',
-      confirm: `再点一次：归档 ${p.threads.length} 个会话（AI 不再看到，消息留着，可以恢复）`,
+      disabled: p.threads.length ? false : '这个项目里没有另开的群聊',
+      confirm: `再点一次：归档 ${p.threads.length} 个群聊（AI 不再看到，消息留着，可以恢复）`,
       run: () =>
         run(async () => {
           // 一个一个来：主进程每次都要重写会话列表
@@ -360,7 +358,7 @@ export function ProjectsPanel({
   const active = rows.find((p) => p.active)
 
   return (
-    <div className="flex h-full flex-col overflow-auto pb-4">
+    <div data-projects-panel={view} className="flex h-full flex-col overflow-auto pb-4">
       {ctx.menu}
       <div className="pt-2">
         <Row
@@ -401,12 +399,12 @@ export function ProjectsPanel({
       <div className="mt-2 flex h-9 shrink-0 items-center justify-between px-3">
         <button
           data-projects-view={view}
-          title={view === 'projects' ? '现在按项目分组。点一下改成不分项目、按时间列全部会话' : '现在按时间列全部会话。点一下改回按项目分组'}
-          aria-label="切换侧栏：按项目 / 全部会话"
+          title={view === 'projects' ? '现在按项目分组。点一下改成不分项目、按时间列全部群聊' : '现在按时间列全部群聊。点一下改回按项目分组'}
+          aria-label="切换侧栏：按项目 / 全部群聊"
           onClick={() => setProjectsView(view === 'projects' ? 'chats' : 'projects')}
           className="-ml-1 flex cursor-pointer items-center gap-1 rounded px-1 py-0.5 text-[11px] font-semibold tracking-wider text-muted hover:bg-hover hover:text-fg"
         >
-          {view === 'projects' ? '项目' : '全部会话'}
+          {view === 'projects' ? '项目' : '全部群聊'}
           <ChevronDown size={12} />
         </button>
         <IconButton title="添加工作区（选一个文件夹，再选哪些 AI 能用）" onClick={() => run(() => addWorkspaceFlow())}>
@@ -433,7 +431,7 @@ export function ProjectsPanel({
           </div>
           <div className="mt-1.5 flex items-center gap-2 text-muted">
             <MessageSquare size={13} className="shrink-0" />
-            {cardRow.threads.length + (cardRow.channel ? 1 : 0)} 个会话 · {cardRow.open.length} 个任务没做完
+            {cardRow.threads.length + (cardRow.channel ? 1 : 0)} 个群聊 · {cardRow.open.length} 个任务没做完
           </div>
           <div className="mt-2 flex items-start gap-2 border-t border-line pt-2 text-muted">
             <FolderOpen size={13} className="mt-0.5 shrink-0" />
@@ -467,7 +465,7 @@ export function ProjectsPanel({
         const machine = p.ws.kind === 'machine'
         const channel: HomeTarget = { kind: 'channel', channel: p.channel?.id ?? `ws:${p.ws.id}` }
         const all = showAll.has(p.ws.id)
-        const tasks = all ? p.open : p.open.slice(0, TASKS_SHOWN)
+        const tasks = all ? p.open : p.open.filter((t, i) => i < TASKS_SHOWN || same(selected, { kind: 'task', workspaceId: p.ws.id, taskId: t.id }))
         const unread = p.channel?.unread ?? 0
         const archivedShown = showArchived.has(p.ws.id)
         const threadRow = (c: GroupChannelInfo) => {
@@ -489,7 +487,7 @@ export function ProjectsPanel({
                 c.thread?.archived ? undefined : (
                   <>
                     <IconButton
-                      title="归档这个会话（AI 不再看到，消息留着）"
+                      title="归档这个群聊（AI 不再看到，消息留着）"
                       data-thread-archive
                       className="opacity-0 group-hover:opacity-100"
                       onClick={(e) => {
@@ -507,7 +505,7 @@ export function ProjectsPanel({
           )
         }
         return (
-          <div key={p.ws.id}>
+          <div key={p.ws.id} data-project-row={p.ws.id}>
             <Row
               icon={machine ? <Monitor size={15} /> : open ? <FolderOpen size={15} /> : <Folder size={15} />}
               title={
@@ -550,7 +548,7 @@ export function ProjectsPanel({
                     <Ellipsis size={13} />
                   </IconButton>
                   <IconButton
-                    title={`在「${p.ws.name}」里开一个会话`}
+                    title={`在「${p.ws.name}」里新建一个群聊`}
                     onClick={(e) => {
                       e.stopPropagation()
                       startChat(p.ws.id)
@@ -590,11 +588,24 @@ export function ProjectsPanel({
                     selected={same(selected, channel)}
                     onClick={() => onSelect(channel)}
                     onContextMenu={(e) => ctx.open(e, mainMenu(channel.channel, p.channel))}
-                    right={<Count n={unread} tone={p.channel?.mentions ? 'bad' : 'accent'} />}
+                    right={
+                      <>
+                        <Count n={unread} tone={p.channel?.mentions ? 'bad' : 'accent'} />
+                        {/* 一直看得见的加号：在这个项目里再开一个群聊。以前只有项目行上悬停才出来的按钮，用户找不到 */}
+                        <IconButton
+                          data-new-group-chat-button={p.ws.id}
+                          title={`在「${p.ws.name}」里新建一个群聊`}
+                          className="text-accent hover:text-accent"
+                          onClick={(e) => {
+                            e.stopPropagation()
+                            startChat(p.ws.id)
+                          }}
+                        >
+                          <Plus size={13} />
+                        </IconButton>
+                      </>
+                    }
                   />
-                )}
-                {chatting === p.ws.id && (
-                  <InlineInput label="新会话的标题" placeholder="会话标题（可以不填），回车创建，Esc 取消" allowEmpty onCancel={() => setChatting(undefined)} onSubmit={(title) => createChat(p.ws.id, title)} />
                 )}
                 {(() => {
                   const allThreads = showThreads.has(p.ws.id)
@@ -603,9 +614,9 @@ export function ProjectsPanel({
                   return (
                     <>
                       {shownThreads.map(threadRow)}
-                      {p.threads.length > THREADS_SHOWN && (
+                      {(allThreads || p.threads.length > shownThreads.length) && p.threads.length > THREADS_SHOWN && (
                         <div className="mx-1.5 cursor-pointer rounded py-1 pl-[52px] text-[11px] text-muted hover:bg-hover hover:text-fg" onClick={() => toggle(setShowThreads, p.ws.id)}>
-                          {allThreads ? '收起会话' : `还有 ${p.threads.length - shownThreads.length} 个会话`}
+                          {allThreads ? '收起群聊' : `还有 ${p.threads.length - shownThreads.length} 个群聊`}
                         </div>
                       )}
                     </>
@@ -638,18 +649,17 @@ export function ProjectsPanel({
                     />
                   )
                 })}
-                {p.open.length > TASKS_SHOWN && (
+                {(all || p.open.length > tasks.length) && p.open.length > TASKS_SHOWN && (
                   <div
                     className="mx-1.5 cursor-pointer rounded py-1 pl-[52px] text-[11px] text-muted hover:bg-hover hover:text-fg"
                     onClick={() => toggle(setShowAll, p.ws.id)}
                   >
-                    {all ? '收起' : `还有 ${p.open.length - TASKS_SHOWN} 个没做完的`}
+                    {all ? '收起任务' : `还有 ${p.open.length - tasks.length} 个任务`}
                   </div>
                 )}
-                {p.open.length === 0 && creating !== p.ws.id && <div className="py-1 pl-[52px] text-[11px] text-faint">没有进行中的任务</div>}
                 {p.archived.length > 0 && (
                   <div className="mx-1.5 cursor-pointer rounded py-1 pl-[52px] text-[11px] text-muted hover:bg-hover hover:text-fg" onClick={() => toggle(setShowArchived, p.ws.id)}>
-                    {archivedShown ? '收起已归档的会话' : `已归档的会话 ${p.archived.length} 个`}
+                    {archivedShown ? '收起已归档的群聊' : `已归档的群聊 ${p.archived.length} 个`}
                   </div>
                 )}
                 {archivedShown && p.archived.map(threadRow)}
@@ -659,14 +669,15 @@ export function ProjectsPanel({
         )
       })}
 
-      {view === 'projects' && (
-        <>
-          <div className="mt-2">
-            <PanelHeader title="最近" />
-          </div>
-          {recent.length === 0 && <div className="px-3 py-1 text-xs text-muted">还没有动静。</div>}
-          {recent.map(itemRow)}
-        </>
+      {view === 'projects' && recent.length > 0 && (
+        <details data-projects-recent className="group/recent mx-1.5 mt-2 border-t border-line-soft pt-1">
+          <summary data-projects-recent-toggle className="flex h-9 cursor-pointer list-none items-center gap-2 rounded-md px-2 text-xs font-medium text-muted hover:bg-hover hover:text-fg">
+            <ChevronRight size={13} className="group-open/recent:rotate-90" />
+            最近 <span className="rounded bg-hover px-1.5 text-[11px] font-normal tabular-nums">{recent.length}</span>
+            {recent.some((item) => item.unread) && <span className="ml-auto text-[11px] text-accent">有未读</span>}
+          </summary>
+          <div data-projects-recent-items className="-mx-1.5">{recent.map(itemRow)}</div>
+        </details>
       )}
     </div>
   )

@@ -5,6 +5,7 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 import { codeIntelFor } from '../src/core/codeIntel'
 import { FileTools } from '../src/core/fileTools'
 import { aspectRatio, sniffImage } from '../src/core/imageInfo'
+import { resolveTransformPlan, transformImage } from '../src/core/imageTransform'
 import { PathGuard } from '../src/core/pathGuard'
 import { PlanStore, planToTodos } from '../src/core/plans'
 
@@ -109,6 +110,46 @@ describe('read_image 的格式识别', () => {
     expect(r.path).toBe('a.png')
     expect(r.data?.length).toBe(r.size)
     await expect(t.readBinary('../outside/secretish.ts', 1024)).rejects.toThrow()
+  })
+  it('resolveTransformPlan：不放大、按需触发转码', () => {
+    const meta = { format: 'png' as const, mime: 'image/png', width: 200, height: 100 }
+    expect(resolveTransformPlan(meta, {})).toBeNull()
+    expect(resolveTransformPlan(meta, { maxWidth: 400 })).toBeNull()
+    expect(resolveTransformPlan(meta, { maxWidth: 100 })).toEqual({ targetFormat: 'png', maxWidth: 100, quality: 75 })
+    expect(resolveTransformPlan(meta, { quality: 60 })).toEqual({ targetFormat: 'jpeg', maxWidth: 0, quality: 60 })
+    expect(resolveTransformPlan(meta, { maxWidth: 100, outputFormat: 'jpeg', quality: 80 })).toEqual({ targetFormat: 'jpeg', maxWidth: 100, quality: 80 })
+  })
+  it('transformImage：SVG 优雅回退；Windows 下支持缩图与转 JPEG', async () => {
+    const svg = Buffer.from('<svg xmlns="http://www.w3.org/2000/svg" width="40" height="20"></svg>')
+    const svgRes = await transformImage(svg, sniffImage(svg)!, { maxWidth: 20 })
+    expect(svgRes.transformed).toBeNull()
+    expect(svgRes.note).toMatch(/SVG/)
+
+    if (process.platform === 'win32') {
+      // 构造一张 100×50 的 24 位 BMP（纯零成本生成），缩成 50 宽并转 JPEG
+      const w = 100
+      const h = 50
+      const rowStride = Math.ceil((w * 3) / 4) * 4
+      const pixelBytes = rowStride * h
+      const bmp = Buffer.alloc(54 + pixelBytes)
+      bmp.write('BM', 0, 'ascii')
+      bmp.writeUInt32LE(54 + pixelBytes, 2)
+      bmp.writeUInt32LE(54, 10)
+      bmp.writeUInt32LE(40, 14)
+      bmp.writeInt32LE(w, 18)
+      bmp.writeInt32LE(h, 22)
+      bmp.writeUInt16LE(1, 26)
+      bmp.writeUInt16LE(24, 28)
+      bmp.fill(0x88, 54)
+      const res = await transformImage(bmp, sniffImage(bmp)!, { maxWidth: 50, outputFormat: 'jpeg', quality: 70 })
+      expect(res.note).toBeUndefined()
+      expect(res.transformed).not.toBeNull()
+      expect(res.transformed!.format).toBe('jpeg')
+      expect(res.transformed!.mime).toBe('image/jpeg')
+      expect(res.transformed!.width).toBe(50)
+      expect(res.transformed!.height).toBe(25)
+      expect(res.transformed!.data.length).toBeLessThan(bmp.length)
+    }
   })
 })
 

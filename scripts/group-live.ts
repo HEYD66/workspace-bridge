@@ -1,5 +1,5 @@
 // 群聊实测：真实 Electron 构建 + 两个 MCP 客户端。用户在界面发消息、AI 互相 @、chat_wait 实时等回复、未读角标
-// 频道规则（.team/chat-contract.md 的 v2）：群聊页默认开当前工作区的频道，AI 不带 channel 发的消息也进这个频道；私聊都在大厅；未读按频道分开算
+// 频道规则：群聊页默认开当前工作区的频道，AI 不带 channel 发的消息也进这个频道；私聊都在大厅；未读按频道分开算
 // 用法：npm run build 后 npx tsx scripts/group-live.ts（截图存 .e2e-out/group-live/）
 import { spawn } from 'node:child_process'
 import fs from 'node:fs'

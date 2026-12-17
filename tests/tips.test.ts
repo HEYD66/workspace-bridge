@@ -26,6 +26,13 @@ describe('即时说明：放在哪', () => {
     expect(p).toEqual({ left: 352, top: 570 - 6 - 24, above: true })
   })
 
+  it("prefer = 'above'（小说明键）：先放上面，不盖住标题下面的控件；上面放不下才放下面", () => {
+    const up = placeTip({ left: 400, top: 300, width: 16, height: 16 }, tip, view, 6, 6, 'above')
+    expect(up).toEqual({ left: 348, top: 300 - 6 - 24, above: true })
+    const down = placeTip({ left: 400, top: 20, width: 16, height: 16 }, tip, view, 6, 6, 'above')
+    expect(down).toEqual({ left: 348, top: 20 + 16 + 6, above: false })
+  })
+
   it('上面下面都放不下：还是放下面（不会算出负的位置）', () => {
     const p = placeTip({ left: 400, top: 5, width: 24, height: 24 }, { width: 120, height: 590 }, view)
     expect(p.above).toBe(false)

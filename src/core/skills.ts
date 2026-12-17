@@ -28,6 +28,11 @@ import type { SkillDetail, SkillInfo, SkillInput, SkillScope, SkillStatus } from
  */
 
 export const SKILL_NAME_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/
+/** T-45：只群聊档随握手读取的固定用户级值守技能名与精简值守卡边界标记 */
+export const CHAT_DUTY_SKILL_NAME = 'bridge-chat-duty'
+export const CHAT_DUTY_CARD_BEGIN = '<!-- BRIDGE_CHAT_DUTY_CARD_BEGIN -->'
+export const CHAT_DUTY_CARD_END = '<!-- BRIDGE_CHAT_DUTY_CARD_END -->'
+export const MAX_CHAT_DUTY_CARD_CHARS = 800
 export const MAX_SKILL_FILES = 1000
 export const MAX_SKILL_BYTES = 20 * 1024 * 1024
 /** read_skill_resource 一次最多返回的字节数 */
@@ -309,6 +314,35 @@ export function parseSkillMd(raw: string): { meta: Record<string, string>; body:
     description = [...(first ?? '')].slice(0, FALLBACK_DESCRIPTION).join('')
   }
   return { meta, body: bodyLines.join('\n'), description }
+}
+
+/**
+ * T-45：从用户级 bridge-chat-duty/SKILL.md 原文中提取并校验精简值守卡。
+ * 要求：具备合法 frontmatter 且 name === 'bridge-chat-duty'、description 非空；
+ * 正文里含唯一一对独立成行的 BRIDGE_CHAT_DUTY_CARD_BEGIN / END 标记；
+ * 卡片非空、不超过 MAX_CHAT_DUTY_CARD_CHARS、不含控制字符/注释嵌套/围栏代码块/本机盘符或 UNC 路径。
+ * 任一不合规格均返回 undefined（调用方安全退回普通只群聊说明）。
+ */
+export function extractChatDutyCard(raw: string): string | undefined {
+  if (typeof raw !== 'string' || !/^\uFEFF?---[ \t]*\r?\n/.test(raw)) return undefined
+  const parsed = parseSkillMd(raw)
+  if (parsed.meta.name !== CHAT_DUTY_SKILL_NAME || !parsed.meta.description?.trim()) return undefined
+
+  const body = parsed.body
+  const firstBegin = body.indexOf(CHAT_DUTY_CARD_BEGIN)
+  if (firstBegin < 0 || body.lastIndexOf(CHAT_DUTY_CARD_BEGIN) !== firstBegin) return undefined
+  const firstEnd = body.indexOf(CHAT_DUTY_CARD_END)
+  if (firstEnd <= firstBegin || body.lastIndexOf(CHAT_DUTY_CARD_END) !== firstEnd) return undefined
+
+  if (!/(?:^|\n)[ \t]*<!-- BRIDGE_CHAT_DUTY_CARD_BEGIN -->[ \t]*\n/.test(body)) return undefined
+  if (!/\n[ \t]*<!-- BRIDGE_CHAT_DUTY_CARD_END -->[ \t]*(?:\n|$)/.test(body)) return undefined
+
+  const card = body.slice(firstBegin + CHAT_DUTY_CARD_BEGIN.length, firstEnd).trim()
+  if (!card || card.length > MAX_CHAT_DUTY_CARD_CHARS) return undefined
+  if (/[\x00-\x08\x0b\x0c\x0e-\x1f]/.test(card)) return undefined
+  if (card.includes('<!--') || card.includes('-->') || /`{3,}|~{3,}/.test(card)) return undefined
+  if (/(?:^|[^A-Za-z0-9])[A-Za-z]:[\\/]/.test(card) || card.includes('\\\\')) return undefined
+  return card
 }
 
 /** 写 frontmatter 时，可能被 YAML（或我们自己的解析器）误读的值加双引号 */
@@ -623,6 +657,54 @@ export class SkillStore {
     return this.scanAll()
       .filter((r) => r.status === 'enabled' && !r.shadowed)
       .map((r) => this.summary(r))
+  }
+
+  /**
+   * T-45：只为只群聊档（lite === 'chat'）网页身份握手读取用户级、已启用的固定 bridge-chat-duty/SKILL.md 中的精简值守卡。
+   * - 严格只看 userDir 与用户级状态（绝不读取或回退 projectDir，防项目同名技能冒充；也不改写 usage / 状态文件）
+   * - 校验 userDir、bridge-chat-duty 目录及 SKILL.md 均无符号链接 / junction 越界，且目录结构合法
+   * - 只读 SKILL.md 单文件，绝不打开或读取任何技能附件（如 wb_chat.py）
+   * - 停用、不存在、不可读、越界或内容不合规格时一律静默返回 undefined
+   */
+  readUserDutyCard(): string | undefined {
+    try {
+      const userDir = this.opts.userDir
+      if (!userDir) return undefined
+
+      const st = this.states.user.get().skills[CHAT_DUTY_SKILL_NAME]
+      if (st?.enabled === false || st?.origin === 'agent') return undefined
+
+      const rootStat = fs.lstatSync(userDir)
+      if (rootStat.isSymbolicLink() || !rootStat.isDirectory() || isLink(userDir)) return undefined
+      const userRootReal = fs.realpathSync.native(userDir)
+
+      const rootEntries = fs.readdirSync(userDir)
+      if (!rootEntries.includes(CHAT_DUTY_SKILL_NAME)) return undefined
+
+      const skillDir = path.join(userDir, CHAT_DUTY_SKILL_NAME)
+      const dirStat = fs.lstatSync(skillDir)
+      if (dirStat.isSymbolicLink() || !dirStat.isDirectory()) return undefined
+      const dirCheck = realMismatch(skillDir, userRootReal)
+      if (dirCheck.link || !dirCheck.real) return undefined
+
+      const w = walkSkillDir(skillDir)
+      if (w.problem) return undefined
+      const md = w.files.find((f) => f.rel === 'SKILL.md')
+      if (!md || md.size <= 0 || md.size > MAX_RESOURCE_BYTES) return undefined
+
+      const mdStat = fs.lstatSync(md.abs)
+      if (mdStat.isSymbolicLink() || !mdStat.isFile() || mdStat.size <= 0 || mdStat.size > MAX_RESOURCE_BYTES) return undefined
+      const mdReal = fs.realpathSync.native(md.abs)
+      if (!samePath(mdReal, path.join(dirCheck.real, 'SKILL.md'))) return undefined
+
+      const buf = fs.readFileSync(md.abs)
+      if (buf.length <= 0 || buf.length > MAX_RESOURCE_BYTES || isBinary(buf)) return undefined
+      const { text, truncated } = toText(buf, MAX_RESOURCE_BYTES)
+      if (truncated) return undefined
+      return extractChatDutyCard(text)
+    } catch {
+      return undefined
+    }
   }
 
   /** 按名字加载（项目级优先）；返回 SKILL.md 全文和技能目录的绝对路径，记一次 loads */

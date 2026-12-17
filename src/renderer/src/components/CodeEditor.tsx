@@ -2,8 +2,16 @@
 //
 // 每个打开的文件是一个独立的 Monaco 模型，切换标签只是换模型，
 // 这样撤销历史、光标、滚动位置都留在各自的标签里，和 VS Code 一样。
+//
+// 这个文件连着整个 Monaco（几 MB），别处不要直接 import：用 CodeEditorLazy.tsx 里按需加载的那个（T-31 拆包）
 import { forwardRef, useEffect, useImperativeHandle, useRef } from 'react'
-import { EDITOR_FONT, monaco, THEME } from '../lib/monaco'
+import { EDITOR_FONT, languageOf, monaco, THEME } from '../lib/monaco'
+import { regexpIndicesSupported } from '../lib/jsCompat'
+
+/** 小地图：窄于 520 不要。「MARK:」分节标题要正则的 d 标志，老内核（Chrome 89）不认、worker 里会报错，就不找了 */
+function minimapOptions(want: boolean | undefined, width: number): monaco.editor.IEditorMinimapOptions {
+  return { enabled: want !== false && width >= 520, maxColumn: 100, renderCharacters: false, showSlider: 'mouseover', showMarkSectionHeaders: regexpIndicesSupported }
+}
 
 export interface CodeEditorHandle {
   /** 标签关掉了：把对应的模型丢掉，不然下次打开同一路径会读到旧内容 */
@@ -16,7 +24,8 @@ export interface CodeEditorHandle {
 export interface CodeEditorProps {
   /** 当前标签的 key（`workspaceId:path`） */
   tabKey: string
-  language: string
+  /** 文件的工作区相对路径，按它的扩展名 / 文件名定语言；空串是纯文本 */
+  path: string
   /** 磁盘 / 服务端的正文 */
   content: string
   /** 正文从外部替换的信号：只有它变了才把 content 写进模型，否则会把用户正在敲的字冲掉 */
@@ -31,9 +40,10 @@ export interface CodeEditorProps {
 }
 
 export const CodeEditor = forwardRef<CodeEditorHandle, CodeEditorProps>(function CodeEditor(
-  { tabKey, language, content, contentSeq, readOnly, minimap, onChange, reveal },
+  { tabKey, path, content, contentSeq, readOnly, minimap, onChange, reveal },
   ref
 ) {
+  const language = path ? languageOf(path) : 'plaintext'
   const hostRef = useRef<HTMLDivElement | null>(null)
   const editorRef = useRef<monaco.editor.IStandaloneCodeEditor | null>(null)
   const models = useRef(new Map<string, monaco.editor.ITextModel>())
@@ -88,7 +98,7 @@ export const CodeEditor = forwardRef<CodeEditorHandle, CodeEditorProps>(function
       fontFamily: EDITOR_FONT,
       fontLigatures: true,
       // 小地图在窄窗口里占地方，但它是"像 VS Code"的关键观感，留着
-      minimap: { enabled: minimap !== false, maxColumn: 100, renderCharacters: false, showSlider: 'mouseover' },
+      minimap: minimapOptions(minimap, hostRef.current.clientWidth),
       scrollBeyondLastLine: false,
       smoothScrolling: true,
       cursorBlinking: 'smooth',
@@ -126,7 +136,11 @@ export const CodeEditor = forwardRef<CodeEditorHandle, CodeEditorProps>(function
       changeRef.current(keyRef.current)
     })
 
-    const ro = new ResizeObserver(() => editor.layout())
+    const ro = new ResizeObserver(() => {
+      const w = hostRef.current?.clientWidth ?? 0
+      if (w > 0) editor.updateOptions({ minimap: minimapOptions(minimap, w) })
+      editor.layout()
+    })
     ro.observe(hostRef.current)
 
     return () => {

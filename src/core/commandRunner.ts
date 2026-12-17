@@ -16,6 +16,7 @@
  * 没有审批、没有执行开关、没有限流：接入的 AI 都能直接执行命令（用户 2026-11-12 的决定）。
  */
 import { execFile } from 'node:child_process'
+import { isProjectCheck } from './projectCheck'
 import { randomBytes } from 'node:crypto'
 import fs from 'node:fs'
 import os from 'node:os'
@@ -139,8 +140,17 @@ function assertToken(token: string): void {
   if (!/^[a-zA-Z0-9_-]+$/.test(token)) throw new Error('Invalid managed terminal protocol token.')
 }
 
-/** Windows（Git Bash / ConPTY）：一次性引导后 exec 成交互式 bash，PS1 里带 W2 标记 */
-export function windowsManagedBashProtocol(token: string): { args: string[]; env: Record<string, string> } {
+/**
+ * Windows（Git Bash / ConPTY）：一次性引导后 exec 成交互式 bash，PS1 里带 W2 标记。
+ * startCwd：PTY 在稳定目录（工作区根）启动，引导里再 cd 进目标目录。Git Bash 的外层进程和 ConPTY 宿主
+ * 会一直占着启动目录，直接在子目录启动会把子目录锁到终端回收（最长 2 小时），删不掉也改不了名
+ */
+const POSIX_CWD_B64 = "$(printf '%s' \"$PWD\" | base64 | tr -d '\\r\\n')"
+// Git Bash 的 $PWD 是 MSYS 挂载路径：%TEMP% 会报成 /tmp/...，normalizeManagedTerminalCwd 转不回 Windows 路径，
+// 按目录复用、受保护目录判断、releaseIdleTerminalsIn 都会认错。pwd -W 直接给 C:/... 形式，失败再退回 $PWD
+const WINDOWS_CWD_B64 = "$(printf '%s' \"$(pwd -W 2>/dev/null || printf '%s' \"$PWD\")\" | base64 | tr -d '\\r\\n')"
+
+export function windowsManagedBashProtocol(token: string, startCwd?: string): { args: string[]; env: Record<string, string> } {
   assertToken(token)
   const bootstrap = [
     // 保留 ISIG 和 ECHO，只关掉额外的规范输入缓冲（否则 MSYS 的定时 read 可能报 EOF）。
@@ -151,6 +161,9 @@ export function windowsManagedBashProtocol(token: string): { args: string[]; env
     // 非交互 bash 会清掉 PS1，先放在私有变量里带过去
     'export PS1="$WSB_MANAGED_PS1"',
     'unset WSB_MANAGED_PS1',
+    // 进目标目录；进不去就退出（启动失败），不在错的目录里默默跑命令
+    'if [ -n "${WSB_START_CWD:-}" ]; then cd -- "$WSB_START_CWD" || exit 97; fi',
+    'unset WSB_START_CWD',
     // 自动化命令不应触发交互式历史展开：例如双引号里的 !! 必须保留为字面量。
     'exec "$BASH" --noprofile --norc -i +H'
   ].join('; ')
@@ -159,12 +172,12 @@ export function windowsManagedBashProtocol(token: string): { args: string[]; env
     '$((__wsb_seq=${__wsb_seq:-0}+1));$?;',
     // 在任何命令替换之前读父 shell 的 PIPESTATUS；@A 给出与 IFS 无关的数字数组声明
     '${PIPESTATUS[*]@A};',
-    "$(printf '%s' \"$PWD\" | base64 | tr -d '\\r\\n')",
+    WINDOWS_CWD_B64,
     '\\a\\]$ '
   ].join('')
   return {
     args: ['--noprofile', '--norc', '-c', bootstrap],
-    env: { PROMPT_COMMAND: '', WSB_MANAGED_PS1: prompt }
+    env: { PROMPT_COMMAND: '', WSB_MANAGED_PS1: prompt, ...(startCwd ? { WSB_START_CWD: startCwd.replace(/\\/g, '/') } : {}) }
   }
 }
 
@@ -173,7 +186,7 @@ export function windowsManagedBashProtocol(token: string): { args: string[]; env
  * （实测 bash 5.3 在 PROMPT_COMMAND 里读不到 PIPESTATUS，所以和 Windows 一样在 PS1 展开时读。）
  */
 export function posixManagedBashProtocol(token: string): { args: string[]; env: Record<string, string> } {
-  const prompt = windowsManagedBashProtocol(token).env.WSB_MANAGED_PS1
+  const prompt = windowsManagedBashProtocol(token).env.WSB_MANAGED_PS1.replace(WINDOWS_CWD_B64, () => POSIX_CWD_B64)
   return {
     args: ['--noprofile', '--norc', '-i', '+H'],
     env: { PROMPT_COMMAND: '', PS1: prompt, PS2: '> ' }
@@ -267,6 +280,14 @@ function realpathOrSelf(p: string): string {
     return fs.realpathSync.native(p)
   } catch {
     return p
+  }
+}
+
+function isDirectory(p: string): boolean {
+  try {
+    return fs.statSync(p).isDirectory()
+  } catch {
+    return false
   }
 }
 
@@ -704,6 +725,8 @@ export interface PtyHostOptions {
   pty: PtyModule
   shell: ShellSpec
   cwd: string
+  /** Windows Git Bash：PTY 进程在这里启动（工作区根），引导脚本再 cd 进 cwd；不给或和 cwd 相同就在 cwd 启动 */
+  spawnCwd?: string
   platform?: NodeJS.Platform
   /** 强制结束整棵进程树（Windows 默认 taskkill /PID pid /T /F） */
   killTree?: (pid: number) => void
@@ -801,8 +824,12 @@ export class ManagedTerminal {
       this.readyRejecter = reject
     })
     const shell = { ...this.opts.shell, args: [...this.opts.shell.args] }
+    // Windows 不在子目录里起进程（外层进程和 ConPTY 宿主会锁住启动目录），在稳定目录起、引导里 cd 过去；POSIX 不锁目录，照旧
+    const spawnCwd =
+      shell.kind === 'windows-bash' && this.opts.spawnCwd && !sameCwd(this.opts.spawnCwd, this.opts.cwd, this.platform) ? this.opts.spawnCwd : undefined
     // 协议里写死的 token 要和这个终端的一致
-    const protocol = shell.kind === 'windows-bash' ? windowsManagedBashProtocol(this.protocolToken) : posixManagedBashProtocol(this.protocolToken)
+    const protocol =
+      shell.kind === 'windows-bash' ? windowsManagedBashProtocol(this.protocolToken, spawnCwd ? this.opts.cwd : undefined) : posixManagedBashProtocol(this.protocolToken)
     shell.args = protocol.args
     shell.env = { ...shell.env, ...protocol.env }
     try {
@@ -810,7 +837,7 @@ export class ManagedTerminal {
         name: this.platform === 'win32' ? 'cmd' : 'xterm-256color',
         cols: 200,
         rows: 50,
-        cwd: this.opts.cwd,
+        cwd: spawnCwd ?? this.opts.cwd,
         env: shell.env
       })
     } catch (e) {
@@ -1305,17 +1332,26 @@ export interface RunCommandInput {
 }
 
 export interface GetOutputOptions {
+  /** 仅外部 MCP 的无等待参数调用使用，避免检查脚本的中间日志反复打断模型。 */
+  checkWaitMs?: number
+  /**
+   * 用户是否按了「全部停下」。只作用于 checkWaitMs 触发的自动等待：调用时已暂停就不等，
+   * 等待中每 200ms 查一次，暂停了就提前返回 wait_result=paused（命令本身不取消，恢复后可继续接读）
+   */
+  isPaused?: () => boolean
   offset?: number
   max_bytes?: number
   /** 最多等多少毫秒（0～MAX_TIMEOUT_MS，默认 0 不等） */
   wait_ms?: number
   /** 等到新输出匹配这个正则（最长 500 字） */
   wait_for?: string
+  wait_exit?: boolean
   /** 调用方断开连接时中止等待 */
   signal?: AbortSignal
 }
 
-export type WaitResult = 'matched' | 'exited' | 'new_output' | 'timeout'
+/** paused：自动等待检查命令期间用户按了「全部停下」，提前返回（命令仍在跑） */
+export type WaitResult = 'matched' | 'exited' | 'new_output' | 'timeout' | 'paused'
 
 /** 用户在工作台看所有 AI 的命令：多一个 owner（agent id） */
 export interface UserCommandItem extends CommandListItem {
@@ -1606,7 +1642,11 @@ export class CommandRunner {
     const state = this.requireState(owner, commandId)
     const offset = clamp(opts.offset, 0, 0, Number.MAX_SAFE_INTEGER)
     const maxBytes = clamp(opts.max_bytes, DEFAULT_OUTPUT_BYTES, 1, MAX_OUTPUT_BYTES)
-    const waitMs = clamp(opts.wait_ms, 0, 0, MAX_TIMEOUT_MS)
+    const automatic = !!opts.checkWaitMs && opts.wait_ms === undefined && opts.wait_for === undefined &&
+      opts.wait_exit === undefined && state.status === 'running' && isProjectCheck(state.command) &&
+      !opts.isPaused?.()
+    const pausedNow = automatic && opts.isPaused ? opts.isPaused : undefined
+    const waitMs = clamp(automatic ? opts.checkWaitMs : opts.wait_ms, 0, 0, MAX_TIMEOUT_MS)
     const pattern = compileWaitPattern(opts.wait_for)
     const waiting = waitMs > 0 || opts.wait_for !== undefined
     if (!waiting) return this.snapshot(state, offset, maxBytes)
@@ -1629,7 +1669,7 @@ export class CommandRunner {
         }
       }
       if (state.status !== 'running' || state.cancelRequested) return { result: 'exited' }
-      if (!pattern && state.output.totalBytes > offset) return { result: 'new_output' }
+      if (!pattern && !opts.wait_exit && !automatic && state.output.totalBytes > offset) return { result: 'new_output' }
       return undefined
     }
 
@@ -1639,6 +1679,7 @@ export class CommandRunner {
       // 先挂上 waiter 再做第一次检查：检查是异步的，期间到的输出也要能叫醒
       outcome = await new Promise<Outcome>((resolve, reject) => {
         let timer: ReturnType<typeof setTimeout> | undefined
+        let pausePoll: ReturnType<typeof setInterval> | undefined
         let done = false
         // 输出一块一块到，每块都 wake 一次：同时只跑一个检查，期间又来的合并成跑完后再检查一次，两次检查至少隔 100ms
         let running = false
@@ -1648,6 +1689,7 @@ export class CommandRunner {
           if (done) return
           done = true
           if (timer) clearTimeout(timer)
+          if (pausePoll) clearInterval(pausePoll)
           state.waiters.delete(wake)
           opts.signal?.removeEventListener('abort', onAbort)
           resolve(o)
@@ -1656,6 +1698,7 @@ export class CommandRunner {
           if (done) return
           done = true
           if (timer) clearTimeout(timer)
+          if (pausePoll) clearInterval(pausePoll)
           state.waiters.delete(wake)
           opts.signal?.removeEventListener('abort', onAbort)
           reject(e)
@@ -1692,6 +1735,12 @@ export class CommandRunner {
         const onAbort = () => settleWith({ result: 'timeout' })
         timer = setTimeout(() => settleWith({ result: 'timeout' }), waitMs)
         timer.unref?.()
+        if (pausedNow) {
+          pausePoll = setInterval(() => {
+            if (pausedNow()) settleWith({ result: 'paused' })
+          }, 200)
+          pausePoll.unref?.()
+        }
         state.waiters.add(wake)
         opts.signal?.addEventListener('abort', onAbort, { once: true })
         void runCheck()
@@ -1790,6 +1839,39 @@ export class CommandRunner {
       this.wakeWaiters(state)
     }
     this.notifyChange()
+  }
+
+  /**
+   * 删除 / 移动目录遇到 EBUSY / EPERM 时调用：关掉 cwd 在 targetAbsPath（含子树）里的空闲终端，释放系统句柄。
+   * 正在跑命令或还在启动的终端绝不强杀，放进 busy 返回：id 是终端编号；终端上有运行中的命令时带 commandId（可用 get_command_output 跟进），
+   * 还在启动、没有命令时省略 commandId。
+   * 路径比较规范化分隔符，Windows 不分大小写；也按真实路径比一次（符号链接 / junction）
+   */
+  releaseIdleTerminalsIn(targetAbsPath: string): { closed: number; busy: Array<{ agentId: string; id: string; cwd: string; commandId?: string }> } {
+    const busy: Array<{ agentId: string; id: string; cwd: string; commandId?: string }> = []
+    let closed = 0
+    if (this.disposed || typeof targetAbsPath !== 'string' || !targetAbsPath.trim()) return { closed, busy }
+    const raw = targetAbsPath.trim()
+    if (!cwdPathApi(this.platform).isAbsolute(raw)) return { closed, busy }
+    const targets = [...new Set([raw, realpathOrSelf(raw)])]
+    const hit = (cwd: string): boolean => {
+      const cands = [...new Set([cwd, realpathOrSelf(cwd)])]
+      return targets.some((t) => cands.some((c) => isPathInside(c, t, this.platform)))
+    }
+    for (const slot of [...this.slots.values()]) {
+      if (slot.closed) continue
+      const cwd = slot.term.currentCwd
+      if (!hit(cwd)) continue
+      if (slot.busy || !slot.term.isReady) {
+        const running = [...this.states.values()].find((s) => s.slotId === slot.id && s.status === 'running')
+        busy.push({ agentId: slot.owner, id: slot.id, cwd, ...(running ? { commandId: running.id } : {}) })
+      } else {
+        this.closeSlot(slot)
+        closed++
+      }
+    }
+    if (closed) this.notifyChange()
+    return { closed, busy }
   }
 
   // ----- 用户（工作台界面）：能看、能停任何 AI 的命令 -----
@@ -1975,7 +2057,7 @@ export class CommandRunner {
     this.pending.set(owner, (this.pending.get(owner) ?? 0) + 1)
     let slot: Slot
     try {
-      slot = await this.createSlot(owner, cwd ?? root)
+      slot = await this.createSlot(owner, cwd ?? root, root)
     } finally {
       const n = (this.pending.get(owner) ?? 1) - 1
       if (n > 0) this.pending.set(owner, n)
@@ -2003,13 +2085,15 @@ export class CommandRunner {
     this.closeSlot(victim)
   }
 
-  private async createSlot(owner: string, cwd: string): Promise<Slot> {
+  private async createSlot(owner: string, cwd: string, root: string): Promise<Slot> {
     const pty = await (this.opts.loadPty ?? defaultLoadPty)()
     const shell = (this.opts.shellSpec ?? (() => managedShellSpec('x', this.platform, process.env, this.opts.extraEnvAllow)))()
     const term = new ManagedTerminal({
       pty,
       shell,
       cwd,
+      // Windows 在工作区根启动 PTY（根不在就退回 cwd），子目录靠引导脚本 cd 进去，不被父进程锁住
+      spawnCwd: isDirectory(root) ? root : undefined,
       platform: this.platform,
       killTree: this.opts.killTree,
       readyTimeoutMs: this.opts.readyTimeoutMs,

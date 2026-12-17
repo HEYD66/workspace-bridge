@@ -1,11 +1,16 @@
-// 群聊（.team/chat-contract.md）：按频道缓存消息、草稿、频道列表，以及消息流用到的纯函数
+// 群聊：按频道缓存消息、草稿、频道列表，以及消息流用到的纯函数
 import { useEffect, useSyncExternalStore } from 'react'
 import type { Agent, BridgeState, GroupChannelInfo, GroupMessage, WorkspaceView } from '../../../core/types'
-import type { GroupChatSendInput } from '../../../shared/api'
+import type { GroupChatSendInput, NewGroupChatThreadOptions } from '../../../shared/api'
 import { errText } from './format'
 
 /** 一次拉多少条；往上翻时再按 before 拉更早的。停在底部时页面上也只留这么多条（用户 #117） */
 export const PAGE = 100
+
+/** 与主消息流分开翻阅，避免定位早期锚点时改变当前滚动位置和已读状态。 */
+export async function summaryPage(channel: string, before: number): Promise<GroupMessage[]> {
+  return window.bridge.listGroupChat({ channel, before, limit: PAGE })
+}
 /** 每个频道在内存里最多留这么多条 */
 const MAX_KEEP = 2000
 /** 单条最长字数（约定：8000） */
@@ -31,7 +36,7 @@ export function markGroupChatRead(channel: string, seq: number): Promise<void> {
 }
 
 /**
- * 设频道的干活方式：leadId 给 AI 的 id 是「分工明确」（它当主脑），给 null 是「灵感激荡」。
+ * 设频道的干活方式：leadId 给 AI 的 id 是「代理模式」（它当主脑），给 null 是「灵感激荡」。
  * subIds 顺便定下子代理（数组是选中的，null 是不挑，不传是不动）。出错时错误写进 useModeError
  */
 export async function setGroupChatLead(channel: string, leadId: string | null, subIds?: string[] | null): Promise<void> {
@@ -44,7 +49,7 @@ export async function setGroupChatLead(channel: string, leadId: string | null, s
   }
 }
 
-/** 「分工明确」的频道选子代理：数组是选中的 AI，null 是不挑（主脑以外都算）。出错时错误写进 useModeError */
+/** 「代理模式」的频道选子代理：数组是选中的 AI，null 是不挑（主脑以外都算）。出错时错误写进 useModeError */
 export async function setGroupChatSubs(channel: string, subIds: string[] | null): Promise<void> {
   setModeError(undefined)
   try {
@@ -66,9 +71,12 @@ export async function setGroupChatParticipants(channel: string, ids: string[] | 
 
 // ========== 会话（项目里另开的群聊） ==========
 
-/** 在一个工作区里新开会话；title 不给由主进程起名。返回新频道的 id */
-export async function newThread(workspaceId: string, title?: string): Promise<string> {
-  return (await window.bridge.newGroupChatThread(workspaceId, title)).id
+/**
+ * 在一个工作区里新开群聊。opts 给字符串是只定标题（不给由主进程起名）；
+ * 给对象是把标题、参与的 AI、第一条消息、要不要归档原来的群一次定下来，主进程校验不过就不建。返回新频道的 id
+ */
+export async function newThread(workspaceId: string, opts?: string | NewGroupChatThreadOptions): Promise<string> {
+  return (await window.bridge.newGroupChatThread(workspaceId, opts)).id
 }
 
 /** 是不是另开的会话（主群聊、大厅不是） */
@@ -370,7 +378,7 @@ export function privateLabel(m: GroupMessage, agents: Agent[]): string | undefin
   return m.to ? `私聊 → ${memberName(m.to, agents)}` : undefined
 }
 
-/** 这个频道的主脑（干活方式是「分工明确」时才有）；主脑已经不在 AI 列表里就当没有 */
+/** 这个频道的主脑（干活方式是「代理模式」时才有）；主脑已经不在 AI 列表里就当没有 */
 export function leadOf(state: BridgeState, channel: string): Agent | undefined {
   const id = channelInfo(state, channel)?.leadId
   return id ? state.agents.find((a) => a.id === id) : undefined
@@ -380,7 +388,7 @@ export function leadOf(state: BridgeState, channel: string): Agent | undefined {
 export type TeamRole = 'lead' | 'sub' | 'out'
 
 /**
- * 「分工明确」的频道里谁是子代理。members 是能进这个频道的 AI。
+ * 「代理模式」的频道里谁是子代理。members 是能进这个频道的 AI。
  * picked：用户挑过没有（没挑过就是主脑以外都算）；ids：现在算子代理的 AI。「灵感激荡」时返回 undefined
  */
 export function subsOf(state: BridgeState, channel: string, members: Agent[]): { picked: boolean; ids: string[] } | undefined {
@@ -395,7 +403,7 @@ export function subsOf(state: BridgeState, channel: string, members: Agent[]): {
 
 /**
  * 「灵感激荡」的频道里谁参与讨论。members 是能进这个频道的 AI。
- * picked：用户挑过没有（没挑过就是都参与）；ids：现在参与的 AI。「分工明确」时返回 undefined
+ * picked：用户挑过没有（没挑过就是都参与）；ids：现在参与的 AI。「代理模式」时返回 undefined
  */
 export function partsOf(state: BridgeState, channel: string, members: Agent[]): { picked: boolean; ids: string[] } | undefined {
   const info = channelInfo(state, channel)
@@ -417,7 +425,7 @@ export function teamRole(state: BridgeState, channel: string, agentId: string): 
 
 /**
  * 这个群聊里的 AI（右栏「活动」按群聊看时用），按 state.agents 的顺序：
- * 任务的线是任务里的 AI；「分工明确」是主脑加子代理；「灵感激荡」是参与讨论的（没挑过就是能进这个频道的全部）
+ * 任务的线是任务里的 AI；「代理模式」是主脑加子代理；「灵感激荡」是参与讨论的（没挑过就是能进这个频道的全部）
  */
 export function channelAgents(state: BridgeState, channel: string): Agent[] {
   const info = channelInfo(state, channel)
@@ -439,20 +447,20 @@ export function subsToSave(checked: string[], candidates: string[]): string[] | 
   return candidates.length > 0 && ids.length === candidates.length ? null : ids
 }
 
-/** 频道列表里那行小字：「分工明确 · 主脑 X」，挑过子代理的再带「子代理 N 个」 */
+/** 频道列表里那行小字：「代理模式 · 主脑 X」，挑过子代理的再带「子代理 N 个」 */
 export function modeLine(state: BridgeState, channel: string): string | undefined {
   const lead = leadOf(state, channel)
   const info = channelInfo(state, channel)
   if (!lead || !info) {
-    if (info?.leadId) return `分工明确 · 主脑 ${memberName(info.leadId, state.agents)}`
+    if (info?.leadId) return `代理模式 · 主脑 ${memberName(info.leadId, state.agents)}`
     const p = info?.partIds?.filter((id) => state.agents.some((a) => a.id === id)).length
     return p ? `灵感激荡 · ${p} 个 AI 参与` : undefined
   }
   const n = info.subIds ? info.subIds.filter((id) => id !== lead.id && state.agents.some((a) => a.id === id)).length : undefined
-  return `分工明确 · 主脑 ${lead.name}${n === undefined ? '' : ` · 子代理 ${n} 个`}`
+  return `代理模式 · 主脑 ${lead.name}${n === undefined ? '' : ` · 子代理 ${n} 个`}`
 }
 
-/** 「分工明确」时发的消息只送给了谁（发的人自己不列）；普通消息和私聊返回 undefined */
+/** 「代理模式」时发的消息只送给了谁（发的人自己不列）；普通消息和私聊返回 undefined */
 export function audienceLabel(m: GroupMessage, agents: Agent[]): string | undefined {
   if (!m.audience || m.to) return undefined
   const others = m.audience.filter((id) => id !== m.from.id)
@@ -465,7 +473,7 @@ export function mentionsUser(m: GroupMessage): boolean {
   return m.from.kind !== 'user' && (m.mentions.includes('user') || m.mentions.includes('*') || m.to === 'user')
 }
 
-/** 和某个成员相关：他发的、发给他的、@ 到他的、「分工明确」时只送给他的 */
+/** 和某个成员相关：他发的、发给他的、@ 到他的、「代理模式」时只送给他的 */
 export function involves(m: GroupMessage, memberId: string): boolean {
   return m.from.id === memberId || m.to === memberId || m.mentions.includes(memberId) || (m.audience?.includes(memberId) ?? false)
 }
@@ -524,6 +532,18 @@ const norm = (s: string) => s.replace(/\s+/g, '').toLowerCase()
 
 /** 「所有人」这一项的别名：输入其中任何一个的开头都能匹配到（插进去的还是「所有人」） */
 const EVERYONE_ALIASES = ['所有人', '全体', '全体成员', '大家', 'all', 'everyone']
+
+/**
+ * 输入 @ 时该列谁：只列本群的 AI（和「所有人」会送到的人是同一批）。
+ * 「灵感激荡」挑过人就是那几个；「代理模式」选过子代理就是主脑加子代理；都没挑过就是能进这个群的全部 AI。
+ * 只收窄候选，不改投递：手打群外 AI 的名字，那句话照旧会送到它那里
+ */
+export function mentionCandidates(members: Agent[], info?: { leadId?: string; subIds?: string[]; partIds?: string[] }): Agent[] {
+  const team = info?.leadId ? (info.subIds ? [info.leadId, ...info.subIds] : undefined) : info?.partIds
+  if (!team) return members
+  const ids = new Set(team)
+  return members.filter((a) => ids.has(a.id))
+}
 
 /** @ 弹出的候选：所有人 + AI 名单，按已输入部分过滤 */
 export function mentionOptions(agents: Agent[], query: string): MentionOption[] {

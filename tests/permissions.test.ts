@@ -13,7 +13,7 @@ import { ConfigStore, LEGACY_CONFIG_COPY, MACHINE_WORKSPACE_ID } from '../src/co
 import { PATH_TOKEN_REJECTED_MESSAGE } from '../src/core/httpServer'
 import { redactText, REDACTED } from '../src/core/redact'
 import type { Agent } from '../src/core/types'
-import { TOOL_NAMES } from '../src/shared/tools'
+import { FULL_TOOL_NAMES } from '../src/core/combinedTools'
 
 let base: string
 let root: string
@@ -141,7 +141,18 @@ describe('接入的 AI 都是完全权限', () => {
   it('刚接入就能读、写、删、执行命令、结束自己的命令，全程没有审批', async () => {
     const a = await join('Alice')
     const names = await toolNames(a.c)
-    expect(names).toEqual([...TOOL_NAMES].sort())
+    expect(names).toEqual([...FULL_TOOL_NAMES].sort())
+    const tools = (await a.c.listTools()).tools
+    const annotations = (name: string) => tools.find(t => t.name === name)?.annotations
+    for (const name of ['whoami', 'workspace_brief', 'get_command_output', 'trash_list', 'browser_info', 'load_skill']) {
+      expect(annotations(name)?.readOnlyHint, name).toBe(true)
+    }
+    for (const name of ['claim_files', 'task_update', 'browser_open', 'trash_restore', 'send_command_input', 'memory_save', 'screenshot']) {
+      expect(annotations(name), name).toMatchObject({ readOnlyHint: false, destructiveHint: false })
+    }
+    for (const name of ['task_delete', 'trash_empty', 'memory_delete', 'cancel_command', 'kill_process', 'run_command']) {
+      expect(annotations(name), name).toMatchObject({ readOnlyHint: false, destructiveHint: true })
+    }
     for (const n of ['run_command', 'send_command_input', 'kill_process', 'delete', 'apply_patch', 'install_skill']) expect(names).toContain(n)
 
     expect(code(await call(a.c, 'read_file', { path: 'src/app.ts' }))).toBe('OK')

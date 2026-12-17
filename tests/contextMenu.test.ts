@@ -1,7 +1,7 @@
 // T-8：通用右键菜单的纯逻辑 + 群聊右键用到的函数 + @ 候选「全体 / all」
 import { describe, expect, it } from 'vitest'
 import { clampPosition, disabledReason, edgeIndex, moveIndex, pressAction, tidyEntries, type MenuAction, type MenuEntry } from '../src/renderer/src/lib/contextMenu'
-import { appendPiece, mentionOptions, mentionText, quoteBlock } from '../src/renderer/src/lib/groupChat'
+import { appendPiece, mentionCandidates, mentionOptions, mentionText, quoteBlock } from '../src/renderer/src/lib/groupChat'
 import type { Agent } from '../src/core/types'
 
 const act = (id: string, extra: Partial<MenuAction> = {}): MenuAction => ({ id, label: id, run: () => {}, ...extra })
@@ -97,6 +97,39 @@ describe('群聊右键：@、引用、往草稿里加', () => {
   })
   it('引用块另起一段', () => {
     expect(appendPiece('你好  \n', '> x\n\n')).toBe('你好\n\n> x\n\n')
+  })
+})
+
+describe('@ 候选：只列本群的 AI', () => {
+  const members = [
+    { id: 'a1', name: 'Alice', color: '#fff' },
+    { id: 'b2', name: 'Bob', color: '#fff' },
+    { id: 'c3', name: 'Carol', color: '#fff' },
+    { id: 'd4', name: 'Dave', color: '#fff' }
+  ] as unknown as Agent[]
+  const ids = (info?: Parameters<typeof mentionCandidates>[1]) => mentionCandidates(members, info).map((a) => a.id)
+  it('没挑过人：能进这个群的 AI 全列', () => {
+    expect(ids()).toEqual(['a1', 'b2', 'c3', 'd4'])
+    expect(ids({})).toEqual(['a1', 'b2', 'c3', 'd4'])
+  })
+  it('灵感激荡挑过人：只列挑的那几个，顺序跟成员栏一致', () => {
+    expect(ids({ partIds: ['c3', 'a1'] })).toEqual(['a1', 'c3'])
+  })
+  it('代理模式选过子代理：只列主脑和子代理', () => {
+    expect(ids({ leadId: 'b2', subIds: ['d4'] })).toEqual(['b2', 'd4'])
+    expect(ids({ leadId: 'b2', subIds: [] })).toEqual(['b2'])
+  })
+  it('代理模式没选子代理：全员都列（@所有人 本来就是全员）', () => {
+    expect(ids({ leadId: 'b2' })).toEqual(['a1', 'b2', 'c3', 'd4'])
+  })
+  it('名单里已经不在这个群的 AI 不会凭空出现', () => {
+    expect(ids({ partIds: ['a1', 'gone'] })).toEqual(['a1'])
+  })
+  it('接到候选菜单上：所有人还在，群外 AI 按名字也搜不出来', () => {
+    const inChat = mentionCandidates(members, { partIds: ['a1', 'b2'] })
+    expect(mentionOptions(inChat, '').map((o) => o.id)).toEqual(['*', 'a1', 'b2'])
+    expect(mentionOptions(inChat, 'dav')).toEqual([])
+    expect(mentionOptions(inChat, 'bo').map((o) => o.id)).toEqual(['b2'])
   })
 })
 

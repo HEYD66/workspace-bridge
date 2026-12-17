@@ -36,6 +36,37 @@ body {
   overflow: hidden;
 }
 
+/* 按输入区而非窗口宽度决定是否显示快捷键。老内核和触屏默认省略提示。 */
+[data-composer] {
+  container-type: inline-size;
+}
+[data-send-hint] { display: none; }
+@container (min-width: 480px) {
+  [data-send-hint] { display: inline; }
+}
+[data-phone-shell] [data-send-hint] { display: none; }
+[data-phone-shell] [data-pause-notice] button,
+[data-phone-shell] [data-agent-quick-actions] button { min-height: 38px; }
+[data-chat-markdown] {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+[data-chat-markdown] pre {
+  max-width: 100%;
+  max-height: min(32rem, 55vh);
+  overflow: auto;
+  scrollbar-width: thin;
+  border-radius: 0.625rem;
+  color: var(--color-fg);
+  tab-size: 2;
+}
+[data-chat-markdown] pre code { white-space: pre; }
+[data-chat-markdown] table {
+  display: block;
+  max-width: 100%;
+  overflow-x: auto;
+}
+
 /* 可选中的文本区域（token、代码、diff、日志） */
 .selectable {
   user-select: text;
@@ -63,6 +94,14 @@ select {
 }
 ::-webkit-scrollbar-corner {
   background: transparent;
+}
+/* 横着滑的窄条（ui.tsx 的 Segmented scroll）：放不下时下面露一道细滚动条，提示还能滑 */
+.hscroll-thin::-webkit-scrollbar {
+  height: 3px;
+}
+.hscroll-thin::-webkit-scrollbar-thumb {
+  border: 0;
+  border-radius: 2px;
 }
 
 @keyframes pulse-dot {
@@ -110,6 +149,21 @@ body.resizing-y .xterm {
 }
 .flash-in {
   animation: flash-in 1.2s ease-out;
+}
+
+/* 从顶栏点过来落到设置页的某一块：外框亮一下，让人看到落在哪 */
+@keyframes spot-flash {
+  0%,
+  40% {
+    box-shadow: 0 0 0 2px rgba(88, 166, 255, 0.75);
+  }
+  100% {
+    box-shadow: 0 0 0 2px rgba(88, 166, 255, 0);
+  }
+}
+[data-spot-flash] {
+  border-radius: 10px;
+  animation: spot-flash 1.8s ease-out;
 }
 
 /*
@@ -207,4 +261,275 @@ body:has([data-phone-shell]) [role='menu'] [role='menuitem'] {
 [data-phone-shell] [data-msg-tools] button {
   width: 34px;
   height: 34px;
+}
+/*
+ * 手机版通用：电脑上 24px 高的小按钮（分段选择、标签、小图标按钮）和勾选框，手指点不准，统一加大。
+ * 各页自己另有规矩的（上面的项目按钮、消息工具条）写在各自那里
+ */
+[data-phone-shell] button.h-6 {
+  height: 32px;
+}
+[data-phone-shell] button.h-6.w-6 {
+  width: 32px;
+}
+[data-phone-shell] button.h-6:not(.w-6) {
+  padding-left: 10px;
+  padding-right: 10px;
+}
+[data-phone-shell] button.h-7 {
+  height: 34px;
+}
+[data-phone-shell] input[type='checkbox'],
+[data-phone-shell] input[type='radio'] {
+  width: 18px;
+  min-width: 18px;
+  height: 18px;
+}
+/* 开关（ui.tsx 的 Switch，36×20）整体放大；transform 不占地方，所以四边再留一点 */
+[data-phone-shell] button[role='switch'] {
+  transform: scale(1.35);
+  margin: 4px 8px;
+}
+/* 小说明键（ui.tsx 的 InfoTip）：手机上图标周围留出手指点得准的地方，浮层的字大一号 */
+[data-phone-shell] [data-info-tip] {
+  width: 30px;
+  height: 30px;
+  margin: -7px 0;
+}
+body:has([data-phone-shell]) [data-info-tip-panel] {
+  font-size: 14px;
+}
+/* 设置页：左边标签、右边内容的两列，手机上改成上下两行 */
+[data-phone-shell] [data-settings-row] {
+  grid-template-columns: minmax(0, 1fr);
+  gap: 6px;
+}
+/* 审计日志：时间范围、常用工具这些小按钮 */
+[data-phone-shell] [data-audit-range] button {
+  min-height: 32px;
+  padding-left: 10px;
+  padding-right: 10px;
+}
+[data-phone-shell] [data-audit-chips] button {
+  min-height: 30px;
+  padding: 0 4px;
+}
+[data-phone-shell] select {
+  min-height: 40px;
+  font-size: 16px;
+}
+/* 画布（手机上占满一屏）：工具栏按钮放大；小地图挪到工具栏上面，不被它压着；点卡片出来的面板改成贴在底下的一条 */
+[data-phone-shell] [data-cv-tools] button {
+  width: 36px;
+  height: 36px;
+}
+[data-phone-shell] [data-cv-tools] [data-cv-zoom] {
+  width: 52px;
+}
+[data-phone-shell] [data-cv-map] {
+  bottom: 100px;
+}
+[data-phone-shell] [data-cv-inspector] {
+  top: auto;
+  right: 12px;
+  bottom: 100px;
+  left: 12px;
+  width: auto;
+  max-height: 55%;
+}
+/* 文件树、搜索、代码编辑区：行高和开关放大到手指点得准，标签页关闭按钮无需悬停直接显示 */
+[data-phone-shell] [data-explorer-root] {
+  min-height: 40px;
+}
+[data-phone-shell] [data-explorer-row] {
+  min-height: 36px;
+}
+[data-phone-shell] [data-explorer-more] {
+  display: inline-flex;
+}
+[data-phone-shell] [data-search-input] {
+  height: 40px;
+  padding-right: 108px;
+  font-size: 16px;
+}
+[data-phone-shell] [data-search-toggle] {
+  width: 32px;
+  height: 32px;
+}
+[data-phone-shell] [data-search-file],
+[data-phone-shell] [data-search-match] {
+  min-height: 36px;
+}
+[data-phone-shell] [data-editor-tabs] {
+  height: 40px;
+}
+[data-phone-shell] [data-editor-tab] {
+  max-width: 180px;
+}
+[data-phone-shell] [data-editor-dirty-dot] {
+  display: inline-block !important;
+}
+[data-phone-shell] [data-editor-tab-close] {
+  display: inline-flex !important;
+  opacity: 1 !important;
+  width: 30px;
+  height: 30px;
+}
+[data-phone-shell] [data-editor-meta] {
+  display: none;
+}
+/* 主群聊那一行的加号、群聊头上的「另起一个群」：放大到手指点得准 */
+/* 干活方式那一排（主脑、子代理 / 参与、成员、两种方式）：代理模式下一行放不下，手机上让它自己换行，不伸出屏幕右边 */
+[data-phone-shell] [data-mode-row] {
+  flex-wrap: wrap;
+  flex-shrink: 1;
+  min-width: 0;
+  row-gap: 6px;
+}
+/* 群头的浮层在可见视口内定位，保持成员选项和整组选项都有独立触区。 */
+[data-phone-shell] [data-sub-list] {
+  width: min(300px, calc(100vw - 28px));
+}
+[data-phone-shell] [data-member-picker] [data-group-check] {
+  width: 44px;
+  height: 44px;
+}
+[data-phone-shell] [data-group-check] > span {
+  width: 20px;
+  height: 20px;
+}
+[data-phone-shell] [data-member-picker] input[type='search'] {
+  height: 36px;
+  font-size: 16px;
+}
+[data-phone-shell] [data-group-toggle],
+[data-phone-shell] [data-sub-list] [data-lead-option],
+[data-phone-shell] [data-sub-list] [data-sub-option] {
+  min-height: 40px;
+  gap: 10px;
+}
+[data-phone-shell] [data-sub-list] [data-lead-option] .text-xs,
+[data-phone-shell] [data-sub-list] [data-sub-option] .text-xs {
+  font-size: 14px;
+}
+[data-phone-shell] [data-sub-list] [data-sub-all] button {
+  min-height: 32px;
+  padding: 0 6px;
+}
+[data-phone-shell] [data-sub-list] [data-sub-actions] button {
+  height: 38px;
+  padding-left: 16px;
+  padding-right: 16px;
+  font-size: 14px;
+}
+[data-phone-shell] [data-new-group-chat-button] {
+  width: 32px;
+  height: 32px;
+}
+[data-phone-shell] [data-start-over] {
+  height: 32px;
+  padding-left: 10px;
+  padding-right: 10px;
+  font-size: 13px;
+}
+/* 「新建群聊 / 另起一个群」的框（NewGroupChatDialog）：四边留窄，字大一号，能点的地方都加高 */
+[data-phone-shell] [data-new-group-chat] {
+  padding: 10px;
+}
+[data-phone-shell] [data-new-group-chat] .text-xs {
+  font-size: 15px;
+}
+[data-phone-shell] [data-new-group-chat] .text-\[11px\] {
+  font-size: 12.5px;
+}
+[data-phone-shell] [data-new-group-chat] .text-\[13px\] {
+  font-size: 16px;
+}
+[data-phone-shell] [data-new-group-chat] [data-ngc-option],
+[data-phone-shell] [data-new-group-chat] [data-ngc-archive] {
+  min-height: 44px;
+  padding: 8px;
+  gap: 10px;
+}
+[data-phone-shell] [data-new-group-chat] [data-ngc-check] {
+  width: 20px;
+  height: 20px;
+}
+[data-phone-shell] [data-new-group-chat] [data-ngc-pick] {
+  gap: 4px;
+}
+[data-phone-shell] [data-new-group-chat] [data-ngc-pick] button {
+  min-height: 32px;
+  padding: 0 8px;
+}
+[data-phone-shell] [data-new-group-chat] [data-ngc-submit],
+[data-phone-shell] [data-new-group-chat] [data-ngc-cancel] {
+  height: 42px;
+  padding-left: 20px;
+  padding-right: 20px;
+  font-size: 15px;
+}
+/* 「成员 / 添加 AI」的框（WorkspaceMembersDialog）：和上面那个框一样，四边留窄，字大一号，能点的地方都加高 */
+[data-phone-shell] [data-workspace-members] {
+  padding: 10px;
+}
+[data-phone-shell] [data-workspace-members] .text-xs {
+  font-size: 15px;
+}
+[data-phone-shell] [data-workspace-members] .text-\[11px\] {
+  font-size: 12.5px;
+}
+[data-phone-shell] [data-workspace-members] .text-\[13px\] {
+  font-size: 16px;
+}
+[data-phone-shell] [data-workspace-members] [data-member-option] {
+  min-height: 44px;
+  padding: 8px;
+  gap: 10px;
+}
+[data-phone-shell] [data-workspace-members] [data-wm-check] {
+  width: 20px;
+  height: 20px;
+}
+[data-phone-shell] [data-workspace-members] [data-wm-pick] {
+  gap: 4px;
+}
+[data-phone-shell] [data-workspace-members] [data-wm-pick] button {
+  min-height: 32px;
+  padding: 0 8px;
+}
+[data-phone-shell] [data-workspace-members] [data-wm-submit],
+[data-phone-shell] [data-workspace-members] [data-wm-cancel] {
+  height: 42px;
+  padding-left: 20px;
+  padding-right: 20px;
+  font-size: 15px;
+}
+/* 团队页成员详情（TeamView 的 AgentSessions）：「当前连接」每一行手机上放不下客户端名字、在用、时间和断开按钮，
+ * 名字会被挤成 0 宽。手机上时间挪到第二行，第一行留给名字（截断，完整名字在 title 里）、在用和断开 */
+[data-phone-shell] [data-agent-session] {
+  flex-wrap: wrap;
+  row-gap: 0;
+}
+[data-phone-shell] [data-agent-session] [data-session-name] {
+  flex: 1 1 0;
+  font-size: 14px;
+}
+[data-phone-shell] [data-agent-session] [data-session-time] {
+  order: 9;
+  flex-basis: 100%;
+  padding-left: 18px;
+  padding-bottom: 4px;
+}
+[data-phone-shell] [data-sessions-drop-all] {
+  min-height: 32px;
+  padding: 0 8px;
+  margin-right: -8px;
+}
+/* 详情页最底下「更换 token / 吊销」旁边那句风险说明：手机上和按钮挤一行会被压成一窄条，挪到按钮下面一整行 */
+[data-phone-shell] [data-agent-danger] {
+  flex-wrap: wrap;
+}
+[data-phone-shell] [data-agent-danger] [data-agent-revoke-risk] {
+  flex-basis: 100%;
 }

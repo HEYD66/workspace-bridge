@@ -5,6 +5,7 @@ import http from 'node:http'
 import type { AddressInfo, Socket } from 'node:net'
 import os from 'node:os'
 import path from 'node:path'
+import zlib from 'node:zlib'
 
 /**
  * 远端查看：把工作台界面开给手机 / 平板的浏览器。
@@ -13,7 +14,7 @@ import path from 'node:path'
  * - 用户勾了「局域网」时监听所有网卡（start('0.0.0.0')），同一个 Wi‑Fi / 路由器下的设备用 http://<这台电脑的地址>:端口 直接进，不经过外网。
  *   口令、cookie、Origin 核对和经隧道进来时一样；只是 http 不加密，cookie 也就不带 Secure
  * - 入口是 /rv/<口令>：口令对了发一个只在这次开启期间有效的 cookie，再跳到 /；之后的请求只认 cookie
- * - 界面文件原样提供；界面调后端走 POST /rv-api/invoke 和 /rv-api/send，后端推送走 GET /rv-api/events 长轮询
+ * - 界面文件压缩了再发（br / gzip，见 serveStatic）；界面调后端走 POST /rv-api/invoke 和 /rv-api/send，后端推送走 GET /rv-api/events 长轮询
  *   （临时隧道会把事件流攒着不发，长轮询每次都是一个完整的响应，不受影响）
  * - 关掉（stop）以后口令和 cookie 一起作废，再开是新的口令
  * - 「重启后保留」（RemotePrefs.keep）：开着的时候把端口、口令和已经进来的设备记在数据目录的 remote-view-kept.json 里，
@@ -230,6 +231,41 @@ function readBody(req: http.IncomingMessage): Promise<string> {
   })
 }
 
+/**
+ * 压缩了再发的界面文件：文本类的。主脚本有十几 MB，原样发的话走的是用户电脑的上行（实测每秒五百多 KB），
+ * 手机第一次打开要等二十多秒；隧道那头虽然也会压，但那是在收完原文之后。图片、woff2 本身压过，不再压
+ */
+const COMPRESSIBLE = new Set(['.html', '.js', '.mjs', '.css', '.json', '.svg', '.map', '.txt', '.ttf'])
+/** 比这小的不压：省不下几个字节 */
+const COMPRESS_MIN_BYTES = 1024
+type Encoding = 'br' | 'gzip'
+
+/** 对方（浏览器或隧道）说它收哪种压缩：先 br，再 gzip；都不收返回 undefined（原样发） */
+export function pickEncoding(header: string | string[] | undefined): Encoding | undefined {
+  const text = (Array.isArray(header) ? header.join(',') : (header ?? '')).toLowerCase()
+  const accepts = (name: string): boolean => {
+    for (const part of text.split(',')) {
+      const [token, ...params] = part.split(';').map((s) => s.trim())
+      if (token !== name) continue
+      const q = params.find((p) => p.startsWith('q='))
+      return q === undefined || Number(q.slice(2)) > 0
+    }
+    return false
+  }
+  if (accepts('br')) return 'br'
+  if (accepts('gzip')) return 'gzip'
+  return undefined
+}
+
+function compress(data: Buffer, enc: Encoding): Promise<Buffer> {
+  return new Promise((resolve, reject) => {
+    const done = (err: Error | null, out: Buffer): void => (err ? reject(err) : resolve(out))
+    // br 用 5 档：十几 MB 的脚本一秒内压完，已经比 gzip 小；最高档要压几十秒，第一个打开的人等不起。都在线程池里压，不卡主进程
+    if (enc === 'br') zlib.brotliCompress(data, { params: { [zlib.constants.BROTLI_PARAM_QUALITY]: 5, [zlib.constants.BROTLI_PARAM_SIZE_HINT]: data.length } }, done)
+    else zlib.gzip(data, { level: 6 }, done)
+  })
+}
+
 const BASE_HEADERS = {
   'referrer-policy': 'no-referrer',
   'x-content-type-options': 'nosniff',
@@ -252,6 +288,8 @@ export class RemoteViewServer {
   private server: http.Server | undefined
   private sockets = new Set<Socket>()
   private passcode = ''
+  /** 压好的界面文件（serveStatic / packedBody）。关掉远端查看时清掉 */
+  private readonly packed = new Map<string, { stamp: string; br?: Promise<Buffer>; gzip?: Promise<Buffer> }>()
   private sessions = new Set<string>()
   private port: number | undefined
   private host: string | undefined
@@ -344,6 +382,7 @@ export class RemoteViewServer {
     this.port = undefined
     this.host = undefined
     this.passcode = ''
+    this.packed.clear()
     this.sessions.clear()
     this.events = []
     this.eventBytes = 0
@@ -501,19 +540,58 @@ export class RemoteViewServer {
     const file = path.resolve(root, rel)
     // 挡住 ../ 这类跳出界面目录去读别的文件
     if (file !== root && !file.startsWith(root + path.sep)) return sendPage(res, 403, '不能访问这个地址。')
-    let data: Buffer
+    const ext = path.extname(file).toLowerCase()
+    const isHtml = ext === '.html'
+    const headers: Record<string, string> = {
+      ...BASE_HEADERS,
+      'content-type': MIME[ext] ?? 'application/octet-stream',
+      // 带哈希的资源文件名每次构建都不同，可以放心缓存；页面本身不缓存
+      'cache-control': isHtml ? 'no-store' : 'private, max-age=86400'
+    }
+    let body: Buffer
     try {
-      data = await fsp.readFile(file)
+      const st = await fsp.stat(file)
+      if (!st.isFile()) throw new Error('not a file')
+      const enc = COMPRESSIBLE.has(ext) && st.size >= COMPRESS_MIN_BYTES ? pickEncoding(req.headers['accept-encoding']) : undefined
+      // 同一个地址，收不收压缩拿到的字节不一样：让中间的缓存分开存
+      if (COMPRESSIBLE.has(ext) && st.size >= COMPRESS_MIN_BYTES) headers.vary = 'accept-encoding'
+      if (enc) {
+        try {
+          body = await this.packedBody(file, `${st.mtimeMs}:${st.size}`, enc)
+          headers['content-encoding'] = enc
+        } catch {
+          // 压不了就原样发，不能因为这个打不开页面
+          body = await fsp.readFile(file)
+        }
+      } else body = await fsp.readFile(file)
     } catch {
       return sendPage(res, 404, '没有这个页面。')
     }
-    const isHtml = path.extname(file).toLowerCase() === '.html'
-    res.writeHead(200, {
-      ...BASE_HEADERS,
-      'content-type': MIME[path.extname(file).toLowerCase()] ?? 'application/octet-stream',
-      // 带哈希的资源文件名每次构建都不同，可以放心缓存；页面本身不缓存
-      'cache-control': isHtml ? 'no-store' : 'private, max-age=86400'
-    })
-    res.end(req.method === 'HEAD' ? undefined : data)
+    headers['content-length'] = String(body.length)
+    res.writeHead(200, headers)
+    res.end(req.method === 'HEAD' ? undefined : body)
+  }
+
+  /**
+   * 一个界面文件压好的样子：每种压缩只压一次，放在内存里（只有界面文件，没有用户的数据）。
+   * 文件变了（改动时间或大小不一样）就重压；同时来的几个请求等同一次压缩
+   */
+  private packedBody(file: string, stamp: string, enc: Encoding): Promise<Buffer> {
+    let entry = this.packed.get(file)
+    if (!entry || entry.stamp !== stamp) {
+      entry = { stamp }
+      this.packed.set(file, entry)
+    }
+    const kept = entry
+    let job = kept[enc]
+    if (!job) {
+      job = fsp.readFile(file).then((data) => compress(data, enc))
+      kept[enc] = job
+      // 这次没压成：下次请求再试，不把失败留在缓存里
+      job.catch(() => {
+        if (kept[enc] === job) delete kept[enc]
+      })
+    }
+    return job
   }
 }

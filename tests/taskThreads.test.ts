@@ -1,4 +1,4 @@
-// 任务的线：每条任务自带一个会话，派活、交付、审查自动记在里面（.team/chat-contract.md v6）
+// 任务的线：每条任务自带一个会话，派活、交付、审查自动记在里面
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
@@ -14,7 +14,7 @@ import type { Agent, BridgeState, GroupChannelInfo, GroupMessage, TaskHistory } 
 let base: string
 
 beforeEach(() => {
-  base = fs.mkdtempSync(path.join(os.tmpdir(), 'wb-task-threads-'))
+  base = fs.mkdtempSync(path.join(os.tmpdir(), 'wb-tafixture_key_threads-'))
 })
 
 afterEach(() => {
@@ -173,7 +173,7 @@ interface Result {
 }
 
 async function connect(token: string): Promise<Client> {
-  const c = new Client({ name: 'task-threads-test', version: '1.0.0' })
+  const c = new Client({ name: 'tafixture_key_threads-test', version: '1.0.0' })
   await c.connect(new StreamableHTTPClientTransport(new URL(url), { requestInit: { headers: { Authorization: `Bearer ${token}` } } }))
   clients.push(c)
   return c
@@ -286,7 +286,7 @@ describe('经过 Bridge 和 MCP：任务的线', () => {
     expect((await chan(a)).find((c) => c.id === line.id)?.unread).toBe(1)
     const read = await call(a.c, 'chat_read', { channel: 'T-1' })
     expect(read.raw).toContain('创建了任务 T-1')
-    expect(read.raw).toContain('"event": true')
+    expect(read.raw).toMatch(/"event":\s*true/)
     expect(read.raw).toContain('注册页先别动')
   })
 

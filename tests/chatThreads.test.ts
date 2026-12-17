@@ -205,7 +205,7 @@ describe('ChatStore：会话', () => {
     const again = store()
     const m = again.send(USER, { text: '清空后第一条' }, WS)
     expect(m.seq).toBe(4)
-    // 分工明确时用户不 @ 只发给主脑：主脑有 1 条未读；Bob 的已读位置原样留着
+    // 代理模式时用户不 @ 只发给主脑：主脑有 1 条未读；Bob 的已读位置原样留着
     expect(again.unread('a_alice', WS).unread).toBe(1)
     expect(again.cursor('a_bob', WS)).toBe(3)
     expect(texts(again, WS)).toEqual(['清空后第一条'])

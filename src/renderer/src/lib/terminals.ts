@@ -2,41 +2,16 @@
 // 底部的终端面板（views/TerminalView.tsx）和右栏的终端标签（views/RightPanel.tsx）都从这里拿，
 // 同一个终端的界面可以从一处挪到另一处（mountTerminal），里面的内容不丢。
 // 终端放在哪：右栏的标签里有它（lib/rightTabs.ts 的 terminal 标签）就在右栏，没有就在底部面板
-import '@xterm/xterm/css/xterm.css'
-import { FitAddon } from '@xterm/addon-fit'
-import { WebLinksAddon } from '@xterm/addon-web-links'
-import { Terminal, type ITheme } from '@xterm/xterm'
+//
+// xterm 本身（lib/xtermView.ts）不在首屏的包里：第一次要建终端界面时才 import()（T-31 拆包）。
+// 列表里的终端一定已经有界面了：先建界面、再进 list，所以 mountTerminal 拿到的 id 都找得到界面
+import type { FitAddon } from '@xterm/addon-fit'
+import type { Terminal } from '@xterm/xterm'
 import { useSyncExternalStore } from 'react'
 import type { TerminalInfo } from '../../../shared/api'
 import { errText } from './format'
 import { closeTab, getPanelTabs, newTabId, pruneTerminalTabs, updatePanelTabs } from './rightTabs'
 
-/** 和 index.css 的深色主题一致（GitHub Dark 的 ANSI 配色） */
-const THEME: ITheme = {
-  background: '#171717',
-  foreground: '#e6edf3',
-  cursor: '#58a6ff',
-  cursorAccent: '#171717',
-  selectionBackground: '#264f78',
-  black: '#484f58',
-  red: '#ff7b72',
-  green: '#3fb950',
-  yellow: '#d29922',
-  blue: '#58a6ff',
-  magenta: '#bc8cff',
-  cyan: '#39c5cf',
-  white: '#b1bac4',
-  brightBlack: '#6e7681',
-  brightRed: '#ffa198',
-  brightGreen: '#56d364',
-  brightYellow: '#e3b341',
-  brightBlue: '#79c0ff',
-  brightMagenta: '#d2a8ff',
-  brightCyan: '#56d4dd',
-  brightWhite: '#ffffff'
-}
-
-const IS_WINDOWS = navigator.userAgent.includes('Windows')
 /** 终端还没建好时先到的输出最多攒这么多（字符） */
 const MAX_EARLY = 256 * 1024
 
@@ -65,37 +40,20 @@ export interface TerminalsState {
 
 const exitNote = (code: number): string => `\r\n\x1b[90m[进程已退出，代码 ${code}]\x1b[0m\r\n`
 
-/** 读不了剪贴板（窗口没焦点等）就算了 */
-async function pasteInto(term: Terminal): Promise<void> {
-  try {
-    const text = await navigator.clipboard.readText()
-    if (text) term.paste(text)
-  } catch {
-    // 忽略
-  }
-  term.focus()
-}
-
-/** 返回 false 表示 xterm 不处理这个按键（不发给 shell） */
-function handleKey(term: Terminal, ev: KeyboardEvent): boolean {
-  if (ev.type !== 'keydown') return true
-  const ctrl = ev.ctrlKey || ev.metaKey
-  if (!ctrl || ev.altKey) return true
-  const k = ev.key.toLowerCase()
-  // 有选中时 Ctrl+C 是复制；没选中时照常发给 shell 中断程序
-  if (k === 'c' && (ev.shiftKey || term.hasSelection())) {
-    if (term.hasSelection()) {
-      ev.preventDefault()
-      void window.bridge.copy(term.getSelection())
-      term.clearSelection()
+type XtermModule = typeof import('./xtermView')
+let xtermLoad: Promise<XtermModule> | undefined
+let xterm: XtermModule | undefined
+/** 按需加载 xterm；加载失败（比如网断了）下次再试 */
+function loadXterm(): Promise<XtermModule> {
+  if (xterm) return Promise.resolve(xterm)
+  xtermLoad ??= import('./xtermView').then(
+    (m) => (xterm = m),
+    (e) => {
+      xtermLoad = undefined
+      throw e
     }
-    return false
-  }
-  // 不拦默认动作：浏览器原生的 paste 事件会交给 xterm，它会处理括号粘贴模式
-  if (k === 'v') return false
-  // 应用自己的快捷键不发给 shell（和 VS Code 一样）
-  if (ev.key === '`' || (!ev.shiftKey && (k === 'p' || k === 'b' || k === 'j')) || (ev.shiftKey && (k === 'f' || k === 'e'))) return false
-  return true
+  )
+  return xtermLoad
 }
 
 const views = new Map<string, View>()
@@ -111,36 +69,11 @@ function set(patch: Partial<TerminalsState>): void {
   for (const l of subs) l()
 }
 
-/** 建 xterm 实例（先不挂到页面上）；restore 为 true 时先到的输出已经在缓冲里，丢掉 */
-function attach(info: TerminalInfo, restore: boolean): View {
+/** 建 xterm 实例（先不挂到页面上）；restore 为 true 时先到的输出已经在缓冲里，丢掉。要先 loadXterm() */
+function attach(x: XtermModule, info: TerminalInfo, restore: boolean): View {
   const existing = views.get(info.id)
   if (existing) return existing
-  const el = document.createElement('div')
-  el.dataset.terminalView = info.id
-  el.style.cssText = 'position:absolute;inset:0;padding:4px 0 0 8px'
-  const term = new Terminal({
-    fontFamily: "'Cascadia Code', 'Cascadia Mono', Consolas, 'Microsoft YaHei UI', monospace",
-    fontSize: 13,
-    cursorBlink: true,
-    scrollback: 5000,
-    theme: THEME,
-    ...(IS_WINDOWS ? { windowsPty: { backend: 'conpty' as const } } : {})
-  })
-  const fit = new FitAddon()
-  term.loadAddon(fit)
-  // Ctrl+点击才打开，免得点终端获取焦点时误开浏览器；window.open 会被主进程转给系统浏览器
-  term.loadAddon(
-    new WebLinksAddon((e, uri) => {
-      if ((e.ctrlKey || e.metaKey) && /^https?:\/\//i.test(uri)) window.open(uri, '_blank')
-    })
-  )
-  term.onData((d) => window.bridge.terminalWrite(info.id, d))
-  term.onBinary((d) => window.bridge.terminalWrite(info.id, d))
-  term.attachCustomKeyEventHandler((ev) => handleKey(term, ev))
-  el.addEventListener('contextmenu', (e) => {
-    e.preventDefault()
-    void pasteInto(term)
-  })
+  const { term, fit, el } = x.createXterm(info.id)
   const v: View = { term, fit, el, opened: false, restoring: false }
   views.set(info.id, v)
   const pending = early.get(info.id)
@@ -156,7 +89,7 @@ function start(): void {
   window.bridge.onTerminalData((id, data) => {
     const v = views.get(id)
     if (!v) {
-      // 新建终端的回复还没到，先攒着
+      // 新建终端的回复还没到（或者 xterm 还在加载），先攒着
       const list = early.get(id) ?? []
       if (list.reduce((n, s) => n + s.length, 0) < MAX_EARLY) list.push(data)
       early.set(id, list)
@@ -177,7 +110,19 @@ function start(): void {
   window.bridge
     .terminalList()
     .then(async (found) => {
-      for (const info of found) attach(info, true).restoring = true
+      // 没有开着的终端就不加载 xterm
+      if (found.length) {
+        const x = await loadXterm()
+        for (const info of found) {
+          attach(x, info, true).restoring = true
+          // 等 xterm 加载的这会儿进程退出了
+          const code = earlyExit.get(info.id)
+          if (code !== undefined) {
+            earlyExit.delete(info.id)
+            info.exitCode = code
+          }
+        }
+      }
       // 这期间新建的排在后面
       const fresh = st.list.filter((t) => !found.some((f) => f.id === t.id))
       set({ list: [...found, ...fresh] })
@@ -266,6 +211,8 @@ export async function createTerminal(opts: { workspaceId?: string; cwd?: string;
   start()
   set({ creating: true, error: undefined })
   try {
+    // xterm 先加载好再开进程：加载失败就不留下一个没界面的终端
+    const x = await loadXterm()
     const cur = opts.like ? views.get(opts.like)?.term : undefined
     const info = await window.bridge.terminalCreate({
       ...(opts.workspaceId ? { workspaceId: opts.workspaceId } : {}),
@@ -273,7 +220,7 @@ export async function createTerminal(opts: { workspaceId?: string; cwd?: string;
       cols: cur?.cols ?? 80,
       rows: cur?.rows ?? 24
     })
-    const v = attach(info, false)
+    const v = attach(x, info, false)
     const code = earlyExit.get(info.id)
     if (code !== undefined) {
       earlyExit.delete(info.id)

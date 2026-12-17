@@ -58,8 +58,10 @@ export function cardMenu(t: CardMenuInfo, a: CardMenuActions): MenuEntry[] {
 // ───── 空白处 ─────
 
 export interface BlankMenuInfo {
-  /** 刚做过一键整理，可以撤销 */
+  /** 你在画布上做过的事还有能撤销的 */
   canUndo: boolean
+  /** 撤销的是哪一步，给人看的一句话（如「删掉便签「买菜」」） */
+  undoLabel?: string
   /** 点在哪个项目的框里（框里的空白处）；不在框里就没有 */
   frame?: FrameMenuInfo
 }
@@ -83,7 +85,7 @@ export function blankMenu(t: BlankMenuInfo, a: BlankMenuActions, f?: FrameMenuAc
     { id: 'fit', label: '全部放进屏幕', icon: ic(Maximize), hint: '0', run: a.fit },
     { id: 'arrange', label: '一键整理', icon: ic(LayoutGrid), run: a.arrange }
   ]
-  if (t.canUndo) out.push({ id: 'undo', label: '撤销刚才的整理', icon: ic(Undo2), run: a.undo })
+  if (t.canUndo) out.push({ id: 'undo', label: t.undoLabel ? `撤销：${t.undoLabel}` : '撤销上一步', icon: ic(Undo2), hint: 'Ctrl+Z', run: a.undo })
   if (t.frame && f) out.push('-', ...frameMenu(t.frame, f))
   return out
 }
@@ -191,5 +193,5 @@ export function hitOf(target: HitTarget | null | undefined): CanvasHit {
 
 /** 框下面「没人接」的任务条 */
 export function openTaskMenu(t: { ref: string }, a: { open: () => void }): MenuEntry[] {
-  return [{ id: 'task-open', label: `打开任务 ${t.ref}`, icon: ic(PanelRight), run: a.open }]
+  return [{ id: 'tafixture_key_open', label: `打开任务 ${t.ref}`, icon: ic(PanelRight), run: a.open }]
 }

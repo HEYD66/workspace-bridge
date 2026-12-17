@@ -1,12 +1,13 @@
 // 画布页：所有项目和里面的 AI 画在一张可以拖动、缩放的图上。
 // 数据拼装和摆放在 lib/canvasBoard.ts（纯计算），记住的位置和侧栏共用的状态在 lib/canvasStore.ts。
 // 画布底座是自己写的（不用画布库），做法学自 Cate：平移缩放只改一层的 transform，不让 React 重画。
-import { AppWindow, Archive, ArchiveRestore, CheckCheck, Columns3, Crown, ListPlus, StickyNote, UserPlus, Eye, EyeOff, FolderGit2, HelpCircle, LayoutGrid, Locate, Map as MapIcon, Maximize, MessageSquare, Minus, Plus, Search, Undo2, User, UsersRound, X } from 'lucide-react'
+import { AlertTriangle, AppWindow, Archive, ArchiveRestore, CheckCheck, Columns3, Crown, ListPlus, StickyNote, UserPlus, Eye, EyeOff, FolderGit2, HelpCircle, LayoutGrid, Locate, Map as MapIcon, Maximize, MessageSquare, Minus, Plus, Search, Undo2, User, UsersRound, X } from 'lucide-react'
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type KeyboardEvent as ReactKeyboardEvent, type MouseEvent as ReactMouseEvent, type PointerEvent as ReactPointerEvent, type ReactNode } from 'react'
 import type { ActivityEvent, BridgeState, TaskItem, TaskStatus } from '../../../core/types'
 import { findNodeInDirection, type Direction } from '../../../shared/canvas/geometry'
 import { panelConnectionCurve, panelConnectionCurvePath } from '../../../shared/canvas/connections'
 import { isMouseWheel } from '../../../shared/canvas/wheelIntent'
+import { parseAttentionNavId } from '../../../shared/attentionNotify'
 import { planJoinTeam } from '../../../shared/canvasActions'
 import { CANVAS_ALL, emptyCanvasDoc, type CanvasNote, type CanvasRelay, type CanvasWidget, type CanvasWidgetKind } from '../../../shared/canvasDoc'
 import { buildCanvasModel, CANVAS_USER_ID, type CanvasAttention, type CanvasCardState } from '../../../shared/canvasModel'
@@ -14,12 +15,13 @@ import { useContextMenu, type MenuEntry } from '../components/ContextMenu'
 import { Avatar, cx } from '../components/ui'
 import { agentOfKey, buildBoard, CARD_H, CARD_W, cardKey, frameKey, layoutBoard, tidyGroup, type Board, type BoardCard, type BoardGroup, type BoardLayout, type BoardLine, type Box, type XY } from '../lib/canvasBoard'
 import { blankMenu, cardMenu, frameMenu, hitOf, lineMenu, noteMenu, openTaskMenu, widgetMenu, type CanvasHit, type FrameMenuActions, type FrameMenuInfo } from '../lib/canvasMenu'
-import { canvasOp, focusOnCanvas, forgetPositions, getCanvasSaved, matchesQuery, patchPositions, replacePositions, saveCamera, setCanvasFlag, setCanvasQuery, setCanvasSelected, useCanvasSaved, useCanvasUi, type Camera } from '../lib/canvasStore'
+import { canvasOp, focusOnCanvas, forgetPositions, getCanvasSaved, matchesQuery, patchPositions, replacePositions, saveCamera, setCanvasFlag, setCanvasQuery, setCanvasSelected, undoCanvas, useCanvasSaved, useCanvasUi, type Camera } from '../lib/canvasStore'
 import { errText, STATUS_META, timeAgo, toolLabel } from '../lib/format'
 import { appendToDraft, LOBBY, mentionText, sendGroupChat, setDraft } from '../lib/groupChat'
 import { openFile } from '../lib/editorStore'
 import { describeMemberStatus } from '../lib/memberStatus'
-import { navigate } from '../lib/nav'
+import { missingCardText, pickAgentCard } from '../lib/canvasTarget'
+import { navigate, useNav } from '../lib/nav'
 import { homeId } from '../lib/projects'
 import { AgentChanges } from './canvas/AgentChanges'
 import { type AgentKind, useAgentKinds } from './canvas/agentKinds'
@@ -84,7 +86,7 @@ const RELAY_LINE = '#a371f7'
 const ATTENTION: Record<CanvasAttention['kind'], string> = { question: '有问题等你回答', review: '交上来等你验收', delivered: '做完了，等你看一眼' }
 /** 框的颜色，按项目顺序轮着用 */
 const FRAME_HUES = ['#58a6ff', '#a371f7', '#3fb950', '#db6d28', '#d29922', '#f778ba', '#39c5cf']
-const GROUP_KIND: Record<BoardGroup['kind'], string> = { team: '分工明确', brainstorm: '灵感激荡', lobby: '还没进项目' }
+const GROUP_KIND: Record<BoardGroup['kind'], string> = { team: '代理模式', brainstorm: '灵感激荡', lobby: '还没进项目' }
 
 const clamp = (v: number, lo: number, hi: number): number => Math.min(hi, Math.max(lo, v))
 
@@ -124,8 +126,8 @@ export function useBoard({ state, events, tasksByWs }: Props, hideOffline: boole
   const now = useNow()
   const archived = docs[CANVAS_ALL]?.archived
   return useMemo(
-    () => buildBoard({ agents: state.agents, roles: state.roles, memberStatus: state.memberStatus, workspaces: state.workspaces, channels: state.chat?.channels, tasksByWs, events, hideOffline, docs, now, archived }),
-    [state.agents, state.roles, state.memberStatus, state.workspaces, state.chat?.channels, tasksByWs, events, hideOffline, docs, now, archived]
+    () => buildBoard({ agents: state.agents, roles: state.roles, memberStatus: state.memberStatus, workspaces: state.workspaces, channels: state.chat?.channels, tasksByWs, events, hideOffline, docs, now, archived, fileClaims: state.fileClaims }),
+    [state.agents, state.roles, state.memberStatus, state.workspaces, state.chat?.channels, tasksByWs, events, hideOffline, docs, now, archived, state.fileClaims]
   )
 }
 
@@ -335,6 +337,47 @@ function lineGeometry(lines: BoardLine[], cards: Record<string, Box>): LineGeo[]
   return out
 }
 
+/** 两个 AI 撞同一个文件的红线：同一对 AI 撞了几个文件只画一条 */
+interface ClashGeo {
+  id: string
+  keys: [string, string]
+  names: [string, string]
+  paths: string[]
+  d: string
+  mid: XY
+}
+
+const CLASH_LINE = '#f85149'
+const baseName = (path: string): string => path.split(/[\\/]/).filter(Boolean).pop() ?? path
+
+function clashGeometry(conflicts: Board['conflicts'], cards: Record<string, Box>): ClashGeo[] {
+  const pairs = new Map<string, ClashGeo>()
+  for (const c of conflicts) {
+    for (let i = 0; i + 1 < c.keys.length; i++) {
+      const [ka, kb] = [c.keys[i], c.keys[i + 1]]
+      const id = [ka, kb].sort().join('|')
+      const had = pairs.get(id)
+      if (had) {
+        if (!had.paths.includes(c.path)) had.paths.push(c.path)
+        continue
+      }
+      const a = cards[ka]
+      const b = cards[kb]
+      if (!a || !b) continue
+      let curve = panelConnectionCurve(toRect(a), toRect(b))
+      if (!curve) continue
+      // 往旁边让一点：这两个人之间多半已经有一条任务线
+      const last = curve.segments[curve.segments.length - 1]?.end ?? curve.start
+      const dx = last.x - curve.start.x
+      const dy = last.y - curve.start.y
+      const len = Math.hypot(dx, dy) || 1
+      curve = panelConnectionCurve(toRect(a), toRect(b), undefined, undefined, { x: curve.midpoint.x + (dy / len) * 34, y: curve.midpoint.y - (dx / len) * 34 }) ?? curve
+      pairs.set(id, { id, keys: [ka, kb], names: [c.holders[i].agentName, c.holders[i + 1].agentName], paths: [c.path], d: panelConnectionCurvePath(curve), mid: curve.midpoint })
+    }
+  }
+  return [...pairs.values()]
+}
+
 // ========== 主区 ==========
 
 type Gesture =
@@ -361,7 +404,9 @@ function CanvasBoard(props: Props) {
   const [anchor, setAnchor] = useState<string>()
   const [selLine, setSelLine] = useState<string>()
   const [marquee, setMarquee] = useState<Box | null>(null)
-  const [undo, setUndo] = useState<Record<string, XY> | null>(null)
+  /** 点中的便签或小窗（按 Delete 删的就是它） */
+  const [picked, setPicked] = useState<string>()
+  const nav = useNav()
   const [help, setHelp] = useState(false)
   const [shelfOpen, setShelfOpen] = useState(false)
   const [link, setLink] = useState<{ from: XY; to: XY } | null>(null)
@@ -435,6 +480,7 @@ function CanvasBoard(props: Props) {
   const selected = useMemo(() => ui.selected.filter((k) => byKey.has(k)), [ui.selected, byKey])
   const selectedSet = useMemo(() => new Set(selected), [selected])
   const lines = useMemo(() => lineGeometry(board.lines, layout.cards), [board.lines, layout.cards])
+  const clashes = useMemo(() => clashGeometry(board.conflicts, layout.cards), [board.conflicts, layout.cards])
   const groupOf = useCallback((key: string) => boardRef.current.cards.find((c) => c.key === key)?.groupId, [])
 
   // 便签：项目里的（AI 贴的、用户贴在某张卡片旁边的）和不属于哪个项目的。拖过的照记的位置放，没拖过的摆在它说的那张卡片或它的项目旁边
@@ -684,6 +730,28 @@ function CanvasBoard(props: Props) {
     // 只在请求号变的时候跑
   }, [focusN])
 
+  // 点了桌面通知（T-19）：通知带来的是「事情所在的项目 id:AI id」，入口（App.tsx）原样放进导航。这里按 AI 的 id 找它现在真正的那张卡片
+  //（卡片在它归属的项目框里，不一定是事情所在的那个项目），飞过去并选中。id 用过就清掉，下次再进画布不重跳。
+  // 等画布存的东西读进来再找：收纳了哪些卡片在那里面，读进来之前被收纳的卡片还画着
+  const jump = nav.section === 'canvas' ? nav.id : undefined
+  useEffect(() => {
+    if (!jump || !saved.loaded) return
+    navigate({ section: 'canvas', id: undefined })
+    const target = parseAttentionNavId(jump)
+    if (!target) return
+    const hit = pickAgentCard(boardRef.current, state.agents, target.agentId)
+    setSelLine(undefined)
+    setPicked(undefined)
+    if (!hit.found) {
+      // 找不到就谁也不选（免得把之前选中的那张当成通知说的），在提示条里说一句原因
+      setCanvasSelected([])
+      setToast(missingCardText(hit))
+      return
+    }
+    setLanes(false)
+    focusOnCanvas('card', hit.key)
+  }, [jump, saved.loaded])
+
   // 镜头跟随：有 AI 开始调工具，就把镜头移到它的卡片上；你自己动过镜头之后先停几秒
   useEffect(() => {
     if (!saved.follow || hidden) return
@@ -840,6 +908,7 @@ function CanvasBoard(props: Props) {
     if (target.closest('button, a, input, textarea, select, [data-cv-nodrag]')) return
     stopFly()
     setHelp(false)
+    setPicked(noteEl && e.button === 0 ? noteEl.dataset.cvNote : undefined)
     const toggle = e.shiftKey || e.ctrlKey || e.metaKey
     const L = layoutRef.current
     const B = boardRef.current
@@ -1057,13 +1126,23 @@ function CanvasBoard(props: Props) {
     const el = e.target as HTMLElement
     if (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA') return
     const mod = e.ctrlKey || e.metaKey
+    // 撤销和删除不抢别人的按键：下拉框、可编辑区域里的，或者已经被里面的控件处理掉的，都不算按在画布上
+    const taken = e.defaultPrevented || el.tagName === 'SELECT' || el.isContentEditable
     if (e.key === ' ') {
       space.current = true
       e.preventDefault()
     } else if (e.key === 'Escape') {
       setCanvasSelected([])
       setSelLine(undefined)
+      setPicked(undefined)
       setHelp(false)
+    } else if (mod && !e.shiftKey && !e.altKey && e.key.toLowerCase() === 'z' && !taken) {
+      e.preventDefault()
+      undoStep()
+    } else if ((e.key === 'Delete' || e.key === 'Backspace') && !taken && !el.closest('[data-cv-ui]')) {
+      // 只认按在画布本身上的：焦点在卡片面板、工具条、加小窗的表单、看板这些浮层里时不删东西
+      e.preventDefault()
+      removeSelection()
     } else if ((mod && e.key.toLowerCase() === 'f') || e.key === '/') {
       e.preventDefault()
       searchRef.current?.focus()
@@ -1105,17 +1184,51 @@ function CanvasBoard(props: Props) {
   }
 
   // ----- 工具条上的动作 -----
+  /** 撤销上一步（Ctrl+Z）：只撤你自己在画布上做的；AI 之后又动过的那几样不硬撤，会说明 */
+  const undoStep = (): void => {
+    undoCanvas()
+      .then((r) => setToast(r.message))
+      .catch((err) => setToast(`没能撤销：${errText(err)}`))
+  }
+  /** Delete：删掉点中的便签 / 小窗 / 接力线；选中的是 AI 卡片就收纳（AI 本身不动）。都能用 Ctrl+Z 拿回来 */
+  const removeSelection = (): void => {
+    if (picked) {
+      const n = notesRef.current.find((x) => x.note.id === picked)
+      const w = (getCanvasSaved().docs[CANVAS_ALL]?.widgets ?? []).find((x) => x.id === picked)
+      if (n) {
+        act(n.doc, [{ op: 'removeNote', id: picked }])
+        forgetPositions([picked])
+        setToast('便签删掉了。按 Ctrl+Z 拿回来')
+      } else if (w?.kind === 'terminal') {
+        // 终端里可能正跑着东西：不让一个键就关掉
+        setToast('终端小窗不能用 Delete 关（里面跑着的东西会停）。要关请点它右上角的 ×')
+        return
+      } else if (w) {
+        act(CANVAS_ALL, [{ op: 'removeWidget', id: picked }])
+        setToast('小窗关掉了。按 Ctrl+Z 拿回来')
+      }
+      setPicked(undefined)
+      return
+    }
+    if (selLine) {
+      const l = boardRef.current.lines.find((x) => x.id === selLine)
+      if (l?.kind === 'relay' && l.workspaceId && l.relayId) {
+        act(l.workspaceId, [{ op: 'removeRelay', id: l.relayId }])
+        setSelLine(undefined)
+        setToast('接力线删掉了。按 Ctrl+Z 拿回来')
+      } else if (l) setToast('这条线代表任务，删不掉：任务做完或者取消了，线自己就没了')
+      return
+    }
+    const ids = selected.map((k) => byKey.get(k)).filter((c): c is BoardCard => c?.kind === 'agent').map((c) => c.id)
+    if (ids.length === 0) return
+    act(CANVAS_ALL, [{ op: 'archive', ids }])
+    setCanvasSelected([])
+    setToast(`收纳了 ${ids.length} 张卡片（AI 本身没动，只是不画了）。按 Ctrl+Z 放回来，或者到工具条的「收纳」里拿`)
+  }
   const arrange = (): void => {
-    setUndo(getCanvasSaved().pos)
     measureShelf()
     replacePositions({})
     setAnchor(undefined)
-    requestAnimationFrame(() => requestAnimationFrame(() => fitAll()))
-  }
-  const undoArrange = (): void => {
-    if (!undo) return
-    replacePositions(undo)
-    setUndo(null)
     requestAnimationFrame(() => requestAnimationFrame(() => fitAll()))
   }
   const tidy = (group: BoardGroup): void => {
@@ -1145,7 +1258,7 @@ function CanvasBoard(props: Props) {
   const blankEntries = (at: XY, frameId?: string): MenuEntry[] => {
     const g = frameId ? boardRef.current.groups.find((x) => x.id === frameId) : undefined
     return blankMenu(
-      { canUndo: !!undo, frame: g ? frameInfo(g) : undefined },
+      { canUndo: !!saved.undoState?.canUndo, undoLabel: saved.undoState?.label, frame: g ? frameInfo(g) : undefined },
       {
         note: () => addNote(undefined, at),
         widget: () => {
@@ -1155,7 +1268,7 @@ function CanvasBoard(props: Props) {
         newAgent: () => setNewAgent(true),
         fit: () => fitAll(),
         arrange,
-        undo: undoArrange
+        undo: undoStep
       },
       g ? frameActs(g) : undefined
     )
@@ -1438,6 +1551,9 @@ function CanvasBoard(props: Props) {
               />
             )
           })}
+          {clashes.map((c) => (
+            <path key={c.id} data-cv-clash-line={c.id} d={c.d} fill="none" stroke={CLASH_LINE} strokeWidth={2.5} strokeDasharray="4 6" strokeLinecap="round" />
+          ))}
           {link && <path data-cv-linking d={`M ${link.from.x} ${link.from.y} L ${link.to.x} ${link.to.y}`} fill="none" stroke="#58a6ff" strokeWidth={2} strokeDasharray="6 5" strokeLinecap="round" markerEnd="url(#cv-arrow-58a6ff)" />}
         </svg>
 
@@ -1451,6 +1567,28 @@ function CanvasBoard(props: Props) {
           const fl = dropInto ? drag?.[c.key] : undefined
           return <CardView key={c.key} card={c} x={fl ? fl.x : r.x} y={fl ? fl.y : r.y} selected={selectedSet.has(c.key)} dim={!!query && !matches.has(c.key)} statusLine={view?.line ?? CARD_STATE[c.state].label} statusTitle={view?.title} kind={c.kind === 'agent' ? kinds[c.id] : undefined} now={now} onChat={onChat} />
         })}
+
+        {clashes.map((c) => (
+          <button
+            key={c.id}
+            data-cv-clash={c.id}
+            title={`${c.names[0]} 和 ${c.names[1]} 都在改：\n${c.paths.join('\n')}\n后存的会盖掉先存的。点一下选中这两张卡片，让其中一个先停手`}
+            onClick={() => {
+              setSelLine(undefined)
+              setCanvasSelected(c.keys)
+              const box = unionBox(c.keys.map((k) => layoutRef.current.cards[k]))
+              if (box) flyTo(cameraFor({ x: box.x - 60, y: box.y - 60, w: box.w + 120, h: box.h + 120 }))
+            }}
+            style={{ left: c.mid.x, top: c.mid.y, borderColor: CLASH_LINE, color: CLASH_LINE }}
+            className="absolute flex max-w-64 -translate-x-1/2 -translate-y-1/2 cursor-pointer items-center gap-1 rounded-full border bg-canvas px-2 py-0.5 text-[11px] font-medium whitespace-nowrap select-none"
+          >
+            <AlertTriangle size={11} className="shrink-0" />
+            <span className="truncate">
+              都在改 {baseName(c.paths[0])}
+              {c.paths.length > 1 ? ` 等 ${c.paths.length} 个文件` : ''}
+            </span>
+          </button>
+        ))}
 
         {lines.map(({ line: l, mid, color }) =>
           l.kind === 'task' && l.tasks?.length ? (
@@ -1486,7 +1624,7 @@ function CanvasBoard(props: Props) {
         )}
 
         {widgets.map(({ widget, box }) => (
-          <div key={widget.id} data-cv-note={widget.id} data-cv-widget={widget.kind} style={{ left: box.x, top: box.y, width: box.w, height: box.h }} className="absolute cursor-grab">
+          <div key={widget.id} data-cv-note={widget.id} data-cv-widget={widget.kind} data-picked={picked === widget.id || undefined} style={{ left: box.x, top: box.y, width: box.w, height: box.h }} className={cx('absolute cursor-grab rounded-md', picked === widget.id && 'outline-2 outline-offset-2 outline-accent')}>
             <WidgetCard
               state={state}
               widget={widget}
@@ -1500,7 +1638,7 @@ function CanvasBoard(props: Props) {
         ))}
 
         {notes.map(({ note, doc, box }) => (
-          <div key={note.id} data-cv-note={note.id} style={{ left: box.x, top: box.y, width: box.w, height: box.h }} className="absolute cursor-grab group-data-[gesture=move]/cv:cursor-grabbing">
+          <div key={note.id} data-cv-note={note.id} data-picked={picked === note.id || undefined} style={{ left: box.x, top: box.y, width: box.w, height: box.h }} className={cx('absolute cursor-grab rounded-md group-data-[gesture=move]/cv:cursor-grabbing', picked === note.id && 'outline-2 outline-offset-2 outline-accent')}>
             <NoteCard
               note={note}
               startEditing={freshNote === note.id}
@@ -1712,11 +1850,11 @@ function CanvasBoard(props: Props) {
         <Tool title="全部放进屏幕（0）" name="fit" onClick={() => fitAll()}>
           <Maximize size={14} />
         </Tool>
-        <Tool title="一键整理：所有卡片和框重新排整齐（可以撤销）" name="arrange" onClick={arrange}>
+        <Tool title="一键整理：所有卡片和框重新排整齐（按 Ctrl+Z 撤销）" name="arrange" onClick={arrange}>
           <LayoutGrid size={14} />
         </Tool>
-        {undo && (
-          <Tool title="撤销刚才的整理" name="undo" onClick={undoArrange}>
+        {saved.undoState?.canUndo && (
+          <Tool title={`撤销：${saved.undoState.label ?? '上一步'}（Ctrl+Z）${saved.undoState.count > 1 ? `，还能再撤 ${saved.undoState.count - 1} 步` : ''}`} name="undo" onClick={undoStep}>
             <Undo2 size={14} />
           </Tool>
         )}

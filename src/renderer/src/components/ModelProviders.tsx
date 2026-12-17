@@ -1,8 +1,8 @@
-import { Check, ChevronRight, Cpu, Download, Loader2, Plus, X, Zap } from 'lucide-react'
+import { AlertTriangle, Check, ChevronRight, Cpu, Download, Loader2, Plus, Terminal, X, Zap } from 'lucide-react'
 import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react'
-import type { AgentModel, BridgeState, ModelProviderView, ProviderInput, ProviderKind } from '../../../shared/api'
+import type { AcpPreset, AgentModel, BridgeState, ModelProviderView, ProviderInput, ProviderKind } from '../../../shared/api'
 import { errText } from '../lib/format'
-import { Badge, Button, Card, ConfirmButton, cx, Field, Input, Segmented } from './ui'
+import { Badge, Button, Card, ConfirmButton, cx, Field, InfoTip, Input, Segmented } from './ui'
 
 /** 提供方列表和 AI 的模型绑定；提供方或绑定变了（onChanged('providers')）自动重新拉 */
 export function useModelProviders() {
@@ -42,9 +42,39 @@ export interface ProviderPreset {
   baseUrl: string
   models?: string[]
   keyOptional?: boolean
+  /** kind 为 acp：是哪一个本机编程代理 */
+  acp?: AcpPreset
+}
+
+/** 本机编程代理（ACP）：工作台在本机拉起它，它用这个 AI 身份的工作台工具干活（和 src/core/llm/acp.ts 的 ACP_PRESETS 对应） */
+export const ACP_INFO: Record<AcpPreset, { label: string; note: string; warn?: boolean; url?: string; urlHint: string; keyHint: string }> = {
+  claude: {
+    label: 'Claude Code',
+    note: '自带的读写文件、跑命令全部关掉，只用工作台的工具（项目权限、审计、全部停下照常生效）。',
+    url: 'Anthropic 格式的接口地址',
+    urlHint: '不填就用本机 Claude Code 自己的登录和设置（CC Switch 切换的供应商也在那里）；填了就用这个地址和下面的 Key',
+    keyHint: '配合上面的地址用；不填地址时不需要'
+  },
+  codex: {
+    label: 'Codex',
+    note: '固定只读模式，关掉跑命令和改文件的工具，只用工作台的工具。',
+    url: 'OpenAI Responses 格式的接口地址',
+    urlHint: '不填就用本机 Codex 的登录（ChatGPT 账号）；填了就用这个地址和下面的 Key',
+    keyHint: '配合上面的地址用'
+  },
+  antigravity: {
+    label: 'Antigravity',
+    warn: true,
+    note: '它自带的工具关不掉：读它自己工作目录里的文件、网页搜索不会来问，直接做；写文件、读工作目录外的文件、跑命令、用它自己另装的 MCP 会来问，工作台一律拒绝。只给信得过的场景用。',
+    urlHint: '',
+    keyHint: ''
+  }
 }
 
 export const PROVIDER_PRESETS: ProviderPreset[] = [
+  { key: 'acp-claude', label: 'Claude Code（本机）', name: 'Claude Code', kind: 'acp', baseUrl: '', keyOptional: true, acp: 'claude' },
+  { key: 'acp-codex', label: 'Codex（本机）', name: 'Codex', kind: 'acp', baseUrl: '', keyOptional: true, acp: 'codex' },
+  { key: 'acp-antigravity', label: 'Antigravity（本机）', name: 'Antigravity', kind: 'acp', baseUrl: '', keyOptional: true, acp: 'antigravity' },
   { key: 'deepseek', label: 'DeepSeek', name: 'DeepSeek', kind: 'openai', baseUrl: 'https://api.deepseek.com', models: ['deepseek-chat', 'deepseek-reasoner'] },
   { key: 'qwen', label: '通义千问', name: '通义千问', kind: 'openai', baseUrl: 'https://dashscope.aliyuncs.com/compatible-mode/v1' },
   { key: 'kimi', label: 'Kimi', name: 'Kimi', kind: 'openai', baseUrl: 'https://api.moonshot.cn/v1' },
@@ -90,9 +120,11 @@ export function ProvidersCard({ state }: { state: BridgeState }) {
       <div className="flex items-center gap-2">
         <Cpu size={15} className="text-accent" />
         <span className="text-[13px] font-medium">模型提供方</span>
+        <InfoTip>内置 AI 用这里的 API Key 直接调用模型，和外部 AI 用同一套工具干活。API Key 只保存在本机。也可以选本机的编程代理（Claude Code、Codex、Antigravity），工作台在本机拉起它干活。</InfoTip>
         {providers && providers.length > 0 && <Badge>{providers.length} 个</Badge>}
         <div className="flex-1" />
         <Button
+          data-providers-add
           onClick={() => {
             setPicking(true)
             setEditing(undefined)
@@ -101,7 +133,6 @@ export function ProvidersCard({ state }: { state: BridgeState }) {
           <Plus size={14} /> 添加
         </Button>
       </div>
-      <p className="mt-1.5 text-xs leading-relaxed text-muted">内置 AI 用这里的 API Key 直接调用模型，和外部 AI 用同一套工具干活。API Key 只保存在本机。</p>
 
       {error && <div className="mt-3 text-xs text-bad">{error}</div>}
       {!providers && !error && <div className="mt-3 text-xs text-muted">加载中…</div>}
@@ -125,12 +156,14 @@ export function ProvidersCard({ state }: { state: BridgeState }) {
                   <div className="flex items-center gap-2">
                     <span className="truncate text-[13px] text-fg">{p.name}</span>
                     {p.kind === 'anthropic' && <Badge>Anthropic</Badge>}
-                    {!p.hasKey && !isLocalUrl(p.baseUrl) && <Badge color="#d29922">没有 API Key</Badge>}
+                    {p.kind === 'acp' && p.acp && <Badge color={ACP_INFO[p.acp.preset].warn ? '#d29922' : undefined}>本机代理 · {ACP_INFO[p.acp.preset].label}</Badge>}
+                    {p.kind !== 'acp' && !p.hasKey && !isLocalUrl(p.baseUrl) && <Badge color="#d29922">没有 API Key</Badge>}
                   </div>
-                  <div className="truncate font-mono text-[11px] text-faint">{p.baseUrl}</div>
+                  <div className="truncate font-mono text-[11px] text-faint">{p.kind === 'acp' ? p.baseUrl || '用代理自己的登录和设置' : p.baseUrl}</div>
                 </div>
                 <span className="shrink-0 text-[11px] text-faint">
-                  {p.models.length} 个模型{users.length ? ` · ${users.length} 个 AI 在用` : ''}
+                  {p.kind === 'acp' ? (p.models.length ? `${p.models.length} 个模型` : '默认模型') : `${p.models.length} 个模型`}
+                  {users.length ? ` · ${users.length} 个 AI 在用` : ''}
                 </span>
               </button>
             )
@@ -190,7 +223,7 @@ function PresetPicker({ onPick, onCancel }: { onPick: (p: ProviderPreset) => voi
             className="min-w-0 cursor-pointer rounded-md border border-line-soft bg-canvas px-3 py-2 text-left transition-colors hover:border-line hover:bg-hover"
           >
             <div className="truncate text-[13px] text-fg">{p.label}</div>
-            <div className="truncate font-mono text-[11px] text-faint">{p.baseUrl ? p.baseUrl.replace(/^https?:\/\//, '') : '填自己的地址'}</div>
+            <div className="truncate font-mono text-[11px] text-faint">{p.acp ? '本机编程代理' : p.baseUrl ? p.baseUrl.replace(/^https?:\/\//, '') : '填自己的地址'}</div>
           </button>
         ))}
       </div>
@@ -225,12 +258,27 @@ function ProviderEditor({
   const [busy, setBusy] = useState('')
   const [error, setError] = useState('')
   const [notice, setNotice] = useState<{ ok: boolean; text: string }>()
+  const [acpPreset, setAcpPreset] = useState<AcpPreset>(initial?.acp?.preset ?? preset?.acp ?? 'claude')
+  const [command, setCommand] = useState(initial?.acp?.command ?? '')
+  const [detected, setDetected] = useState<Record<AcpPreset, string | null>>()
+  const isAcp = kind === 'acp'
+  useEffect(() => {
+    if (isAcp) window.bridge.detectAcpAgents().then(setDetected, () => setDetected(undefined))
+  }, [isAcp])
 
   const url = cleanBaseUrl(baseUrl)
-  const valid = !!name.trim() && validBaseUrl(url)
+  const urlOk = isAcp ? url === '' || validBaseUrl(url) : validBaseUrl(url)
+  const valid = !!name.trim() && urlOk
   const dirty =
-    !view || name.trim() !== view.name || kind !== view.kind || url !== view.baseUrl || apiKey.trim() !== '' || models.join('\n') !== view.models.join('\n')
-  const keyOptional = !!preset?.keyOptional || isLocalUrl(url)
+    !view ||
+    name.trim() !== view.name ||
+    kind !== view.kind ||
+    url !== view.baseUrl ||
+    apiKey.trim() !== '' ||
+    models.join('\n') !== view.models.join('\n') ||
+    (isAcp && (acpPreset !== view.acp?.preset || command.trim() !== (view.acp?.command ?? '')))
+  const keyOptional = !!preset?.keyOptional || isLocalUrl(url) || isAcp
+  const info = ACP_INFO[acpPreset]
 
   function apply(v: ModelProviderView) {
     setView(v)
@@ -239,14 +287,19 @@ function ProviderEditor({
     setBaseUrl(v.baseUrl)
     setModels(v.models)
     setApiKey('')
+    if (v.acp) {
+      setAcpPreset(v.acp.preset)
+      setCommand(v.acp.command ?? '')
+    }
     onSaved(v)
   }
 
   /** 按当前填写的内容保存；apiKey 留空不改，over.apiKey 传空字符串是清除 */
   async function persist(over: { apiKey?: string } = {}): Promise<ModelProviderView> {
     if (!name.trim()) throw new Error('先填名字')
-    if (!validBaseUrl(url)) throw new Error('地址要以 http:// 或 https:// 开头')
+    if (!urlOk) throw new Error('地址要以 http:// 或 https:// 开头')
     const input: ProviderInput = { id: view?.id, name: name.trim(), kind, baseUrl: url, models }
+    if (isAcp) input.acp = { preset: acpPreset, ...(command.trim() ? { command: command.trim() } : {}) }
     if ('apiKey' in over) input.apiKey = over.apiKey
     else if (apiKey.trim()) input.apiKey = apiKey.trim()
     const v = await window.bridge.saveProvider(input)
@@ -286,17 +339,27 @@ function ProviderEditor({
       const list = [...new Set(await window.bridge.fetchProviderModels(v.id))]
       // 接口返回的在前，手动加的保留在后面
       const merged = [...list, ...v.models.filter((m) => !list.includes(m))]
-      apply(await window.bridge.saveProvider({ id: v.id, name: v.name, kind: v.kind, baseUrl: v.baseUrl, models: merged }))
-      setNotice({ ok: true, text: list.length ? `拉取到 ${list.length} 个模型` : '接口没有返回模型，可以手动添加' })
+      apply(await window.bridge.saveProvider({ id: v.id, name: v.name, kind: v.kind, baseUrl: v.baseUrl, models: merged, ...(v.acp ? { acp: v.acp } : {}) }))
+      setNotice({ ok: true, text: list.length ? `拉取到 ${list.length} 个模型` : v.kind === 'acp' ? '代理没有报模型清单，可以手动添加，或者用它自己的默认模型' : '接口没有返回模型，可以手动添加' })
     })
+
+  // 本机代理：已保存、还没有模型清单时，打开就自动拉一次（每个提供方只自动拉一次，失败了不反复拉）
+  const autoFetched = useRef(new Set<string>())
+  useEffect(() => {
+    const k = view ? `${view.id}|${view.acp?.preset ?? ''}` : ''
+    if (!view || view.kind !== 'acp' || view.models.length || busy || autoFetched.current.has(k)) return
+    autoFetched.current.add(k)
+    void fetchModels()
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [view?.id, view?.acp?.preset, view?.models.length])
 
   const test = () =>
     run('test', async () => {
       const v = await ensureSaved()
-      const m = (v.models.includes(testModel) ? testModel : '') || v.models[0]
+      const m = (v.models.includes(testModel) ? testModel : '') || v.models[0] || (v.kind === 'acp' ? 'default' : '')
       if (!m) throw new Error('先添加或拉取一个模型')
       const r = await window.bridge.testProvider(v.id, m)
-      setNotice({ ok: r.ok, text: r.ok ? `${m} 可用，用时 ${r.latencyMs} ms${r.message ? `：${r.message}` : ''}` : r.message || '测试失败' })
+      setNotice({ ok: r.ok, text: r.ok ? (v.kind === 'acp' ? `${r.message}（用时 ${r.latencyMs} ms）` : `${m} 可用，用时 ${r.latencyMs} ms${r.message ? `：${r.message}` : ''}`) : r.message || '测试失败' })
     })
 
   return (
@@ -306,20 +369,66 @@ function ProviderEditor({
         {users.length > 0 && <span className="truncate text-[11px] text-faint">在用：{users.join('、')}</span>}
       </div>
 
-      <div className="grid grid-cols-[minmax(0,1fr)_minmax(0,2fr)] gap-3">
-        <Field label="名字">
-          <Input value={name} onChange={(e) => setName(e.target.value)} placeholder="如 公司内网模型" />
-        </Field>
-        <Field label="地址">
-          <Input value={baseUrl} onChange={(e) => setBaseUrl(e.target.value)} placeholder="https://example.com/v1" spellCheck={false} className="font-mono text-xs" />
-        </Field>
-      </div>
+      {isAcp ? (
+        <>
+          <div className="grid grid-cols-[minmax(0,1fr)_minmax(0,2fr)] gap-3">
+            <Field label="名字">
+              <Input value={name} onChange={(e) => setName(e.target.value)} placeholder="如 本机 Claude Code" />
+            </Field>
+            <Field label="本机代理">
+              <Segmented
+                data-acp-preset
+                value={acpPreset}
+                onChange={(v) => {
+                  // 换了代理：原来的模型清单是那一家的，清掉；保存后自动重新拉
+                  if (v !== acpPreset) setModels([])
+                  setAcpPreset(v)
+                }}
+                options={(Object.keys(ACP_INFO) as AcpPreset[]).map((k) => ({ value: k, label: ACP_INFO[k].label, title: ACP_INFO[k].note }))}
+              />
+            </Field>
+          </div>
+          <div data-acp-note className={cx('flex items-start gap-2 rounded-md border px-3 py-2 text-xs leading-relaxed', info.warn ? 'border-warn/40 bg-warn/10 text-warn' : 'border-line-soft bg-canvas text-muted')}>
+            {info.warn ? <AlertTriangle size={13} className="mt-0.5 shrink-0" /> : <Terminal size={13} className="mt-0.5 shrink-0" />}
+            <span>
+              {info.note} 群里 @ 它或给它派活时，工作台在本机拉起它、接着同一个会话聊；过程和结果在它的对话里，回群由它自己用 chat_send 发。
+            </span>
+          </div>
+          <Field label="程序路径" info="不填就用自动找到的。.js 文件用工作台自带的 node 跑，.cmd 经命令行跑，其余直接跑。">
+            <Input
+              value={command}
+              onChange={(e) => setCommand(e.target.value)}
+              data-acp-command
+              placeholder={detected ? (detected[acpPreset] ? `自动找到：${detected[acpPreset]}` : '没找到，先安装或填路径') : '检测中…'}
+              spellCheck={false}
+              className="font-mono text-xs"
+            />
+          </Field>
+          {info.url && (
+            <Field label={`${info.url}（可不填）`} info={info.urlHint}>
+              <Input value={baseUrl} onChange={(e) => setBaseUrl(e.target.value)} placeholder="不填：用代理自己的登录" spellCheck={false} className="font-mono text-xs" />
+            </Field>
+          )}
+        </>
+      ) : (
+        <>
+          <div className="grid grid-cols-[minmax(0,1fr)_minmax(0,2fr)] gap-3">
+            <Field label="名字">
+              <Input value={name} onChange={(e) => setName(e.target.value)} placeholder="如 公司内网模型" />
+            </Field>
+            <Field label="地址">
+              <Input value={baseUrl} onChange={(e) => setBaseUrl(e.target.value)} placeholder="https://example.com/v1" spellCheck={false} className="font-mono text-xs" />
+            </Field>
+          </div>
 
-      <Field label="接口格式">
-        <Segmented value={kind} onChange={setKind} options={KIND_OPTIONS} />
-      </Field>
+          <Field label="接口格式">
+            <Segmented value={kind} onChange={setKind} options={KIND_OPTIONS} />
+          </Field>
+        </>
+      )}
 
-      <Field label="API Key" hint={keyOptional ? '本机的模型服务一般不需要 API Key。' : undefined}>
+      {(!isAcp || info.url) && (
+      <Field label={isAcp ? 'API Key（可不填）' : 'API Key'} info={isAcp ? info.keyHint : keyOptional ? '本机的模型服务一般不需要 API Key，可以留空。' : undefined}>
         <div className="flex items-center gap-2">
           <Input
             type="password"
@@ -341,8 +450,12 @@ function ProviderEditor({
           )}
         </div>
       </Field>
+      )}
 
-      <Field label="模型" hint="内置 AI 从这里选模型。可以手动添加，也可以从接口拉取。">
+      <Field
+        label={isAcp ? '模型（可不填）' : '模型'}
+        info={isAcp ? '不填就用代理自己的默认模型。填了的话，绑定 AI 时可以从这里选；名字要是这个代理（或上面那个地址）认的。' : '内置 AI 从这里选模型。可以手动添加，也可以从接口拉取。'}
+      >
         {models.length > 0 && (
           <div className="flex max-h-36 flex-wrap gap-1 overflow-auto rounded-md border border-line-soft bg-canvas p-1.5">
             {models.map((m) => (
@@ -369,8 +482,8 @@ function ProviderEditor({
           <Button disabled={!modelInput.trim()} onClick={addModels}>
             添加
           </Button>
-          <Button disabled={!!busy || !valid} onClick={fetchModels}>
-            {busy === 'fetch' ? <Loader2 size={13} className="animate-spin" /> : <Download size={13} />} 从接口拉取
+          <Button disabled={!!busy || !valid} onClick={fetchModels} data-fetch-models title={isAcp ? '拉起本机代理开一个会话，看它报哪些模型（不发话、不花额度）' : undefined}>
+            {busy === 'fetch' ? <Loader2 size={13} className="animate-spin" /> : <Download size={13} />} {isAcp ? '从代理拉取' : '从接口拉取'}
           </Button>
           {models.length > 5 && (
             <Button variant="ghost" onClick={() => setModels([])}>
@@ -398,7 +511,7 @@ function ProviderEditor({
             ))}
           </select>
         )}
-        <Button disabled={!!busy || !valid} onClick={test} title={dirty ? '先保存再测试' : '发一条很短的消息试连'}>
+        <Button disabled={!!busy || !valid} onClick={test} title={dirty ? '先保存再测试' : isAcp ? '拉起本机代理握一次手（不发话、不花额度）' : '发一条很短的消息试连'}>
           {busy === 'test' ? <Loader2 size={13} className="animate-spin" /> : <Zap size={13} />} {busy === 'test' ? '测试中…' : '测试'}
         </Button>
         <div className="flex-1" />

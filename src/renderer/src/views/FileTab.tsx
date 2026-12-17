@@ -5,12 +5,11 @@ import { AlertTriangle, FileText, Loader2, RotateCw, Save, ExternalLink } from '
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { flushSync } from 'react-dom'
 import type { ActivityEvent, BridgeState, FileContent } from '../../../shared/api'
-import { CodeEditor, type CodeEditorHandle } from '../components/CodeEditor'
+import { CodeEditor, type CodeEditorHandle } from '../components/CodeEditorLazy'
 import { FileIcon } from '../components/FileIcon'
 import { Button, cx, EmptyState } from '../components/ui'
 import { openFile } from '../lib/editorStore'
 import { errText, FILE_WRITE_TOOLS, formatBytes } from '../lib/format'
-import { languageOf } from '../lib/monaco'
 import { cancelCloseFileTab, closeFileTab, getRightFiles, markRightFilesDeleted, onRightFileSignal, renameRightFiles, resetRightFiles, setRightFileDirty, useRightFiles } from '../lib/rightFiles'
 import { fileTabKey, type PanelTab } from '../lib/rightTabs'
 
@@ -370,7 +369,7 @@ export function RightFiles({ state, events, tabs, activeId }: { state: BridgeSta
           <CodeEditor
             ref={codeRef}
             tabKey={shownKey ?? ''}
-            language={shown ? languageOf(shown.path) : 'plaintext'}
+            path={shown?.path ?? ''}
             content={cur?.content ?? ''}
             contentSeq={cur?.seq ?? 0}
             readOnly={!editable}

@@ -89,6 +89,8 @@ export interface Selector {
   fromStep?: string
   /** 和 fromStep 一起用：只要 fromStep 这一步，不连带后面的 */
   onlyStep?: boolean
+  /** 只看这个时间（毫秒）之后存的 */
+  since?: number
 }
 
 export interface RollbackConflict {
@@ -568,6 +570,7 @@ export class CheckpointStore {
         x.kind === 'edit' &&
         (!sel.agentId || x.agentId === sel.agentId) &&
         (!sel.session || x.session === sel.session) &&
+        (!sel.since || x.ts >= sel.since) &&
         (!sel.task || (x.task ?? '').toLowerCase() === sel.task.toLowerCase())
     )
   }
@@ -580,6 +583,7 @@ export class CheckpointStore {
           x.kind === 'rollback' &&
           (!sel.agentId || x.agentId === sel.agentId) &&
           (!sel.session || x.session === sel.session) &&
+          (!sel.since || x.ts >= sel.since) &&
           (!sel.task || (x.task ?? '').toLowerCase() === sel.task.toLowerCase())
       )
     )

@@ -158,7 +158,10 @@ export function ScheduleList({ state, selected, onSelect }: { state: BridgeState
   const elsewhere = all.length - list.length
   return (
     <div className="flex h-full flex-col">
-      <PanelHeader title="定时任务">
+      <PanelHeader
+        title="定时任务"
+        info="到点往群聊发消息（可以 @ AI，它会收到通知，内置 AI 会自动接活）、在任务板上派任务，或者直接给内置 AI 发一条消息。每个工作区有自己的定时任务，到点了不管开着哪个工作区都会运行。时间按这台电脑的时区算；电脑睡眠、工作台关着时错过的，下次打开只补跑最近一次。"
+      >
         <Button size="sm" variant="ghost" onClick={() => onSelect('new')} title="新建定时任务">
           <Plus size={13} /> 新建
         </Button>
@@ -309,6 +312,10 @@ function ScheduleEditor({ state, item, onSaved, onDeleted }: { state: BridgeStat
   const [channel, setChannel] = useState(init.channel)
   const [text, setText] = useState(ac?.kind === 'chat' ? ac.text : '')
   const [mention, setMention] = useState<string[]>(init.mention)
+  const [mentionQuery, setMentionQuery] = useState('')
+  const mentioned = agents.filter((a) => mention.includes(a.id)).map((a) => a.name)
+  const needle = mentionQuery.trim().toLowerCase()
+  const matches = needle ? agents.filter((a) => a.name.toLowerCase().includes(needle)) : agents
   const [wsId, setWsId] = useState(init.wsId)
   const [title, setTitle] = useState(ac?.kind === 'task' ? ac.title : '')
   const [desc, setDesc] = useState(ac?.kind === 'task' ? ac.description : '')
@@ -413,7 +420,7 @@ function ScheduleEditor({ state, item, onSaved, onDeleted }: { state: BridgeStat
         <Input value={name} maxLength={60} placeholder="例如：每天早上汇报进度" onChange={(e) => setName(e.target.value)} />
       </Field>
 
-      <Field label="频率" hint="按这台电脑的时区算。电脑睡眠或工作台关着时错过的，只补跑最近一次；「全部停下」时到点的不跑">
+      <Field label="频率" info="按这台电脑的时区算。电脑睡眠或工作台关着时错过的，只补跑最近一次；「全部停下」时到点的不跑。">
         <Segmented
           value={kind}
           onChange={setKind}
@@ -471,19 +478,26 @@ function ScheduleEditor({ state, item, onSaved, onDeleted }: { state: BridgeStat
               ))}
             </select>
           </Field>
-          <Field label="@ 哪些 AI" hint="被 @ 的 AI 下次调用工具时会看到这条消息；内置 AI 会自动开始处理">
-            <div className="flex flex-wrap gap-1.5">
-              {agents.length === 0 && <span className="text-xs text-faint">还没有 AI</span>}
-              {agents.map((a) => (
-                <button
-                  key={a.id}
-                  onClick={() => toggleMention(a.id)}
-                  className={cx('h-7 cursor-pointer rounded-full border px-2.5 text-xs', mention.includes(a.id) ? 'border-accent bg-accent/20 text-fg' : 'border-line text-muted hover:text-fg')}
-                >
-                  @{a.name}
-                </button>
-              ))}
-            </div>
+          <Field label="@ 哪些 AI" info="被 @ 的 AI 下次调用工具时会看到这条消息；内置 AI 会自动开始处理。">
+            {agents.length === 0 ? <span className="text-xs text-faint">还没有 AI</span> : (
+              <details className="rounded-md border border-line bg-canvas text-xs" onToggle={(e) => { if (!e.currentTarget.open) setMentionQuery('') }}>
+                <summary className="cursor-pointer list-inside truncate px-2.5 py-2 text-muted hover:text-fg" title={mentioned.join('、')}>
+                  {mentioned.length ? `已选 ${mentioned.length} 个 · ${mentioned.join('、')}` : '选择 AI（可多选）'}
+                </summary>
+                <div className="space-y-1 px-2 pb-2">
+                  <Input type="search" placeholder="搜索 AI 名称" aria-label="搜索要提及的 AI" value={mentionQuery} onChange={(e) => setMentionQuery(e.target.value)} />
+                  <div className="max-h-44 overflow-y-auto overscroll-contain">
+                    {matches.map((a) => (
+                      <label key={a.id} className="flex h-7 cursor-pointer items-center gap-2 rounded px-1 hover:bg-hover">
+                        <input type="checkbox" checked={mention.includes(a.id)} onChange={() => toggleMention(a.id)} />
+                        <span className="truncate" title={a.name}>@{a.name}</span>
+                      </label>
+                    ))}
+                    {!matches.length && <div className="p-2 text-muted">没有匹配的 AI</div>}
+                  </div>
+                </div>
+              </details>
+            )}
           </Field>
           <Field label="消息">
             <TextArea rows={4} value={text} maxLength={4000} placeholder="例如：请汇报一下昨天的进度和今天的计划" onChange={(e) => setText(e.target.value)} />
@@ -493,7 +507,11 @@ function ScheduleEditor({ state, item, onSaved, onDeleted }: { state: BridgeStat
 
       {akind === 'task' && (
         <>
-          <Field label="派到哪个工作区的任务板" hint={workspaces.find((w) => w.id === wsId)?.kind === 'machine' ? '「整台电脑」的任务板：只有在团队页勾了「整台电脑」的 AI 才看得到。你自己到任务页，在左侧上方点「整台电脑」就能看到这些任务' : undefined}>
+          <Field
+            label="派到哪个工作区的任务板"
+            hint={workspaces.find((w) => w.id === wsId)?.kind === 'machine' ? '「整台电脑」的任务板：只有在团队页勾了「整台电脑」的 AI 才看得到' : undefined}
+            info={workspaces.find((w) => w.id === wsId)?.kind === 'machine' ? '你自己到任务页，在左侧上方点「整台电脑」就能看到这些任务。' : undefined}
+          >
             <select className={selectCls} value={wsId} onChange={(e) => setWsId(e.target.value)}>
               {workspaces.length === 0 && <option value="">（先添加工作区）</option>}
               {workspaces.map((w) => (
@@ -525,7 +543,7 @@ function ScheduleEditor({ state, item, onSaved, onDeleted }: { state: BridgeStat
 
       {akind === 'builtin' && (
         <>
-          <Field label="内置 AI" hint="要先在对话页或团队页给它绑定模型；它正在回复时这次会失败">
+          <Field label="内置 AI" info="要先在对话页或团队页给它绑定模型；它正在回复时这次会失败。">
             <select className={selectCls} value={builtinAgent} onChange={(e) => setBuiltinAgent(e.target.value)}>
               <option value="">选择 AI</option>
               {agents.map((a) => (

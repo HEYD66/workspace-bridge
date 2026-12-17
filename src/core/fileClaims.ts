@@ -139,6 +139,32 @@ export class FileClaimStore {
   private readonly now: () => number
   /** 给占用人推通知的去重：writer|owner|path → 上次推送时间（只在内存） */
   private readonly notified = new Map<string, number>()
+  private readonly writing = new Set<{ agentId: string; paths: string[]; conflicts: Set<string> }>()
+
+  /** 自动登记在落盘后才生效，另记并发中的写入，两个写入者都能看到提醒。 */
+  beginWrite(agentId: string, paths: string[]): () => string | undefined {
+    if (this.mode === 'off') return () => undefined
+    const normalized = paths.flatMap((p) => {
+      try { return [this.key(this.normalize(p))] } catch { return [] }
+    })
+    const conflicts = new Set<string>()
+    const entry = { agentId, paths: normalized, conflicts }
+    for (const other of this.writing) {
+      if (other.agentId === agentId) continue
+      for (const p of normalized) for (const q of other.paths) {
+        if (p === q || p.startsWith(q + '/') || q.startsWith(p + '/')) {
+          conflicts.add(p)
+          other.conflicts.add(q)
+        }
+      }
+    }
+    this.writing.add(entry)
+    return () => {
+      this.writing.delete(entry)
+      if (!conflicts.size) return
+      return '【并发写入提醒】其他成员同时操作了相同路径或其上下级目录，核对最终内容：' + [...conflicts].slice(0, 5).join('、')
+    }
+  }
 
   constructor(file: string, opts: FileClaimOptions) {
     this.root = path.resolve(opts.root)
@@ -286,6 +312,17 @@ export class FileClaimStore {
           d.claims.push({ id: newId(), agentId: holder.agentId, agentName: holder.agentName, session, paths: [n], task, kind: 'implicit', createdAt: t, expiresAt: t + IMPLICIT_TTL_MIN * MINUTE })
         }
       }
+    })
+  }
+
+  /** 删除或移走后的登记清理。按字面路径和目录边界匹配，不把文件名当作 glob。 */
+  releaseImplicit(holder: ClaimHolder, removed: string[]): number {
+    if (!removed.length) return 0
+    const roots = removed.map(p => this.key(this.normalize(p)))
+    return this.removeWhere(c => {
+      if (c.kind !== 'implicit' || c.agentId !== holder.agentId || c.session !== (holder.session ?? null)) return false
+      const file = this.key(c.paths[0]) // touch 为每个路径单独存一条
+      return roots.some(root => file === root || file.startsWith(root + '/'))
     })
   }
 

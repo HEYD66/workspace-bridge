@@ -11,8 +11,8 @@ export type TaskActor = Actor
 export interface TaskDeps {
   /** AI 名字；不存在返回 undefined */
   nameOf: (agentId: string) => string | undefined
-  /** 给某个 AI 留一条提示，它下次调用工具时会看到 */
-  notify: (agentId: string, text: string) => void
+  /** 给某个 AI 留一条提示，它下次调用工具时会看到；taskId：这条提示是关于哪条任务的（本机代理按任务线分会话用） */
+  notify: (agentId: string, text: string, taskId?: string) => void
   /** 工作区根目录和是不是整台电脑，用来规范化 allowedPaths；不给时不能设置 allowedPaths */
   scope?: () => ScopeOptions
 }
@@ -40,6 +40,8 @@ function fieldChange(field: TaskFieldChange['field'], from: string, to: string):
  * 任务板。把任务派给别人时记下 managedBy（派活的人）。
  * - 派活的是另一个 AI：执行者只能提交到 review，由派活的 AI 审查通过才算 done。
  * - 派活的是用户（或任务是用户建的、没人派）：不用等用户审查，执行者做完直接 done；提交 review 也直接记成 done。
+ * - AI 把任务提交 review 或标 done：只有执行者本人能做（用户不受限），派活的人不能替执行者提交再自己审。
+ * - 审查：不能审查自己的交付，也不能审查自己提交审查的那一版（历史里最近一次 status → review 是谁提交的）。
  */
 export class TaskStore {
   private store: JsonStore<{ seq: number; tasks: TaskItem[] }>
@@ -82,14 +84,38 @@ export class TaskStore {
     if (id && !this.deps.nameOf(id)) throw new ToolError('NOT_FOUND', `AI ${id} 不存在，用 team_list 查看可用成员`)
   }
 
+  private who(id: string | undefined): string {
+    if (!id) return '（无）'
+    if (id === 'user') return '用户'
+    return this.deps.nameOf(id) ?? id
+  }
+
+  /** AI 把任务提交审查或标完成：只有执行者本人能做（用户不受限）。堵住「派活的人替执行者提交审查，再自己审查通过」 */
+  private assertExecutor(task: TaskItem, actor: TaskActor, status: TaskStatus): void {
+    if (actor.kind === 'user' || (task.assigneeId && task.assigneeId === actor.id)) return
+    const what = status === 'review' ? '提交审查' : '标记完成'
+    if (!task.assigneeId) {
+      throw new ToolError('FORBIDDEN', `${task.ref} 还没有执行者，只有执行者能${what}：要自己做先用 task_claim 认领再${what}；要交给别人用 task_assign 指派`)
+    }
+    const assignee = this.who(task.assigneeId)
+    const reviewerId = task.managedBy ?? task.createdBy
+    const reviewerIsMe = reviewerId === actor.id
+    const next = reviewerIsMe
+      ? task.status === 'review'
+        ? `它已在审查中，请用 task_update(action=review, decision=accept|reject) 给出审查结论`
+        : `你是审查人：等 ${assignee} 提交审查后用 task_update(action=review, decision=accept|reject) 审查`
+      : `进展或意见请写进 note，或在任务线里找 ${assignee}`
+    throw new ToolError('FORBIDDEN', `${task.ref} 的执行者是 ${assignee}，审查人是 ${reviewerIsMe ? '你' : this.who(reviewerId)}：只有执行者本人能${what}。${next}`)
+  }
+
   private log(t: TaskItem, actor: Actor, action: string, note?: string): void {
     t.updatedAt = Date.now()
     t.history.push({ ts: t.updatedAt, actorId: actor.id, actorName: actor.name, action, note: note?.slice(0, 2000) })
     if (t.history.length > 100) t.history.splice(0, t.history.length - 100)
   }
 
-  private notify(agentId: string | undefined, actor: Actor, text: string): void {
-    if (agentId && agentId !== actor.id && agentId !== 'user') this.deps.notify(agentId, text)
+  private notify(agentId: string | undefined, actor: Actor, text: string, taskId?: string): void {
+    if (agentId && agentId !== actor.id && agentId !== 'user') this.deps.notify(agentId, text, taskId)
   }
 
   /** 规范化 allowedPaths；空数组和 null 返回 undefined（不限范围） */
@@ -135,7 +161,7 @@ export class TaskStore {
       this.log(task, actor, 'created', notes.length ? notes.join('；') : undefined)
       d.tasks.push(task)
     })
-    this.notify(task.assigneeId, actor, `${actor.name} 给你派了任务 ${task.ref}「${task.title}」，用 task_get 查看详情`)
+    this.notify(task.assigneeId, actor, `${actor.name} 给你派了任务 ${task.ref}「${task.title}」，用 task_get 查看详情`, task.id)
     return task
   }
 
@@ -164,6 +190,9 @@ export class TaskStore {
     // 审查人：派活的人；没人派时是创建者。审查人是用户时不用审查
     const reviewer = task.managedBy
     const userReviews = (reviewer ?? task.createdBy) === 'user'
+    const changing = input.status !== undefined && input.status !== task.status
+    // 标完成只能由执行者本人（先于 REVIEW_REQUIRED：非执行者不该被引导去「提交审查」）
+    if (changing && input.status === 'done') this.assertExecutor(task, actor, 'done')
     if (input.status === 'done' && reviewer && reviewer !== 'user' && reviewer !== actor.id && actor.kind !== 'user') {
       throw new ToolError('REVIEW_REQUIRED', `${task.ref} 由 ${this.deps.nameOf(reviewer) ?? reviewer} 派发，需要审查：请把 status 设为 review，并在 result 写交付说明`)
     }
@@ -171,6 +200,8 @@ export class TaskStore {
     if (input.status === 'review' && task.status !== 'review' && actor.kind !== 'user' && !(input.result ?? task.result ?? '').trim()) {
       throw new ToolError('INVALID_ARGS', `提交 ${task.ref} 审查时必须在 result 写交付说明（做了什么、结果在哪、怎么验证）`)
     }
+    // 提交审查只能由执行者本人（参数校验之后再查权限）
+    if (changing && input.status === 'review') this.assertExecutor(task, actor, 'review')
     // AI 把用户的任务提交审查：没有人要点「通过」，直接算完成
     const status: TaskStatus | undefined = input.status === 'review' && userReviews && actor.kind !== 'user' ? 'done' : input.status
     if (input.result !== undefined) task.result = input.result.slice(0, 8000)
@@ -178,7 +209,7 @@ export class TaskStore {
       task.status = status
       if (status === 'review' || status === 'blocked') {
         notifyTarget = reviewer ?? task.createdBy
-        notifyText = `${actor.name} 把 ${task.ref}「${task.title}」${status === 'review' ? '提交审查，请用 task_review 处理' : '标记为受阻'}${input.note ? `：${input.note}` : ''}`
+        notifyText = `${actor.name} 把 ${task.ref}「${task.title}」${status === 'review' ? '提交审查，请用 task_update(action=review, decision=accept|reject) 处理' : '标记为受阻'}${input.note ? `：${input.note}` : ''}`
       }
     }
     const autoDone = status === 'done' && input.status === 'review'
@@ -194,7 +225,7 @@ export class TaskStore {
       task = this.find(d.tasks, key)
       ;({ notifyTarget, notifyText } = this.applyUpdate(task, actor, input))
     })
-    this.notify(notifyTarget, actor, notifyText)
+    this.notify(notifyTarget, actor, notifyText, task.id)
     return task
   }
 
@@ -203,9 +234,24 @@ export class TaskStore {
     this.store.mutate((d) => {
       task = this.find(d.tasks, key)
       if (task.status !== 'review') throw new ToolError('INVALID_STATE', `${task.ref} 当前状态是 ${task.status}，不在审查中`)
-      // 唯一的限制：不能审查自己的交付。没人派给你、自己建自己做的任务直接设为 done，不用审查
-      if (task.assigneeId === actor.id && actor.kind !== 'user') {
-        throw new ToolError('FORBIDDEN', task.managedBy ? '不能审查自己的交付' : `${task.ref} 不是别人派给你的，没有审查人：直接用 task_update 把 status 设为 done`)
+      if (actor.kind !== 'user') {
+        // 不能审查自己的交付。没人派给你、自己建自己做的任务直接设为 done，不用审查
+        if (task.assigneeId === actor.id) {
+          throw new ToolError(
+            'FORBIDDEN',
+            task.managedBy
+              ? `${task.ref} 的执行者是你，审查人是 ${this.who(task.managedBy)}：不能审查自己的交付，等审查人审查`
+              : `${task.ref} 不是别人派给你的，没有审查人：直接用 task_update 把 status 设为 done`
+          )
+        }
+        // 也不能审查自己提交审查的那一版（比如先自己认领提交、再指派给别人）
+        const submit = [...task.history].reverse().find((h) => h.action === 'status → review')
+        if (submit && submit.actorId === actor.id) {
+          throw new ToolError(
+            'FORBIDDEN',
+            `${task.ref} 这一版是你提交审查的（执行者是 ${this.who(task.assigneeId)}）：不能审查自己提交的交付。请执行者本人重新提交，或由另一位成员审查`
+          )
+        }
       }
       task.status = decision === 'accept' ? 'done' : 'in_progress'
       this.log(task, actor, decision === 'accept' ? 'review: accepted' : 'review: rejected', note)
@@ -213,7 +259,8 @@ export class TaskStore {
     this.notify(
       task.assigneeId,
       actor,
-      decision === 'accept' ? `${actor.name} 通过了 ${task.ref}「${task.title}」` : `${actor.name} 退回了 ${task.ref}「${task.title}」：${note ?? '请查看任务记录'}`
+      decision === 'accept' ? `${actor.name} 通过了 ${task.ref}「${task.title}」` : `${actor.name} 退回了 ${task.ref}「${task.title}」：${note ?? '请查看任务记录'}`,
+      task.id
     )
     return task
   }
@@ -228,7 +275,7 @@ export class TaskStore {
       if (task.status === 'done') task.status = 'todo'
       this.log(task, actor, 'assigned', assigneeId ? `→ ${this.deps.nameOf(assigneeId)}` : '取消指派')
     })
-    this.notify(assigneeId, actor, `${actor.name} 把任务 ${task.ref}「${task.title}」交给了你，用 task_get 查看详情`)
+    this.notify(assigneeId, actor, `${actor.name} 把任务 ${task.ref}「${task.title}」交给了你，用 task_get 查看详情`, task.id)
     return task
   }
 
@@ -323,7 +370,7 @@ export class TaskStore {
         ;({ notifyTarget, notifyText } = this.applyUpdate(task, actor, { status: input.status, result: input.result, note: input.note }))
       }
     })
-    this.notify(notifyTarget, actor, notifyText)
+    this.notify(notifyTarget, actor, notifyText, task.id)
     return task
   }
 
@@ -346,7 +393,7 @@ export class TaskStore {
       this.log(task, actor, 'question_added', `${question.id}：${question.text}`)
     })
     for (const id of new Set([task.managedBy, task.createdBy])) {
-      this.notify(id, actor, `${actor.name} 在 ${task.ref}「${task.title}」提了问题 ${question.id}，等你决定：${clip(question.text)}（用 task_get 查看）`)
+      this.notify(id, actor, `${actor.name} 在 ${task.ref}「${task.title}」提了问题 ${question.id}，等你决定：${clip(question.text)}（用 task_get 查看）`, task.id)
     }
     return { task, question }
   }
@@ -363,7 +410,7 @@ export class TaskStore {
       this.log(task, actor, 'question_answered', `${question.id} → ${question.answer}`)
     })
     for (const id of new Set([question.askedBy, task.assigneeId])) {
-      this.notify(id, actor, `${actor.name} 回答了 ${task.ref}「${task.title}」的问题 ${question.id}：${clip(question.answer ?? '')}`)
+      this.notify(id, actor, `${actor.name} 回答了 ${task.ref}「${task.title}」的问题 ${question.id}：${clip(question.answer ?? '')}`, task.id)
     }
     return { task, question }
   }
@@ -380,7 +427,7 @@ export class TaskStore {
       this.log(task, actor, 'question_closed', `${question.id}${question.closeNote ? `：${question.closeNote}` : ''}`)
     })
     for (const id of new Set([question.askedBy, task.assigneeId])) {
-      this.notify(id, actor, `${actor.name} 关掉了 ${task.ref}「${task.title}」的问题 ${question.id}${question.closeNote ? `：${clip(question.closeNote)}` : ''}`)
+      this.notify(id, actor, `${actor.name} 关掉了 ${task.ref}「${task.title}」的问题 ${question.id}${question.closeNote ? `：${clip(question.closeNote)}` : ''}`, task.id)
     }
     return { task, question }
   }
@@ -405,7 +452,7 @@ export class TaskStore {
     })
     if (actor) {
       for (const t of gone) {
-        if (t.status !== 'done') this.notify(t.assigneeId, actor, `${actor.name} 删除了任务 ${t.ref}「${t.title}」，不用再做了`)
+        if (t.status !== 'done') this.notify(t.assigneeId, actor, `${actor.name} 删除了任务 ${t.ref}「${t.title}」，不用再做了`, t.id)
       }
     }
     return out

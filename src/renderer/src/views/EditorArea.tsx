@@ -2,14 +2,13 @@
 import { AlertTriangle, FileText, Loader2, RotateCw, Save, X } from 'lucide-react'
 import { useCallback, useEffect, useRef, useState } from 'react'
 import type { ActivityEvent, BridgeState, FileContent } from '../../../shared/api'
-import { CodeEditor, type CodeEditorHandle } from '../components/CodeEditor'
+import { CodeEditor, type CodeEditorHandle } from '../components/CodeEditorLazy'
 import { useContextMenu } from '../components/ContextMenu'
 import { FileIcon } from '../components/FileIcon'
 import { Button, cx, EmptyState } from '../components/ui'
 import { closeTabs, getEditor, moveTab, pinTab, setActiveTab, setTabDirty, useEditor } from '../lib/editorStore'
 import { errText, FILE_WRITE_TOOLS, formatBytes } from '../lib/format'
 import { editorTabMenu, joinRoot, tabsToClose } from '../lib/menus'
-import { languageOf } from '../lib/monaco'
 
 /** 一个标签读盘 / 存盘的进展 */
 interface TabData {
@@ -45,7 +44,15 @@ function blockOf(f: FileContent): TabData['block'] {
   return undefined
 }
 
-export function EditorArea({ state, events }: { state: BridgeState | null; events: ActivityEvent[] }) {
+export function EditorArea({
+  state,
+  events,
+  onAllClosed
+}: {
+  state: BridgeState | null
+  events: ActivityEvent[]
+  onAllClosed?: () => void
+}) {
   const { tabs, active, activeKey, reveal } = useEditor()
   const [data, setData] = useState<Record<string, TabData>>({})
   const [pendingClose, setPendingClose] = useState<string[] | null>(null)
@@ -196,6 +203,7 @@ export function EditorArea({ state, events }: { state: BridgeState | null; event
     dropData(keys)
     closeTabs(keys)
     setPendingClose(null)
+    if (getEditor().tabs.length === 0) onAllClosed?.()
   }
 
   const requestClose = (keys: string[]): void => {
@@ -210,9 +218,7 @@ export function EditorArea({ state, events }: { state: BridgeState | null; event
     const i = tabs.findIndex((x) => x.key === t.key)
     const closeSome = (which: 'others' | 'right' | 'all'): void => requestClose(tabsToClose(tabs, i, which).map((x) => x.key))
     const root = state?.workspaces.find((w) => w.id === t.workspaceId)?.root
-    ctx.open(
-      e,
-      editorTabMenu(i, tabs.length, {
+    const items = editorTabMenu(i, tabs.length, {
         close: () => requestClose([t.key]),
         closeOthers: () => closeSome('others'),
         closeRight: () => closeSome('right'),
@@ -221,7 +227,7 @@ export function EditorArea({ state, events }: { state: BridgeState | null; event
         copyRelPath: () => void window.bridge.copy(t.path),
         reveal: () => void window.bridge.revealPath(t.workspaceId, t.path).catch(() => undefined)
       })
-    )
+    ctx.open(e, window.bridge.isRemote ? items.filter((it) => it === '-' || it.id !== 'reveal') : items)
   }
 
 
@@ -244,7 +250,7 @@ export function EditorArea({ state, events }: { state: BridgeState | null; event
   return (
     <div className="relative flex h-full flex-col">
       {/* 标签栏 */}
-      <div className="flex h-9 shrink-0 items-stretch overflow-x-auto border-b border-line bg-panel">
+      <div data-editor-tabs className="flex h-9 min-w-0 max-w-full shrink-0 items-stretch overflow-x-auto border-b border-line bg-panel">
         {tabs.map((t) => (
           <div
             key={t.key}
@@ -272,6 +278,7 @@ export function EditorArea({ state, events }: { state: BridgeState | null; event
               codeRef.current?.focus()
             }}
             onDoubleClick={() => pinTab(t.key)}
+            data-editor-tab
             title={t.path}
             className={cx(
               'group relative flex max-w-[220px] shrink-0 cursor-pointer items-center gap-1.5 border-r border-line pr-1.5 pl-3 text-xs select-none',
@@ -282,32 +289,22 @@ export function EditorArea({ state, events }: { state: BridgeState | null; event
             {activeKey === t.key && <span className="absolute inset-x-0 top-0 h-px bg-accent" />}
             <FileIcon name={fileName(t.path)} size={14} />
             <span className="truncate">{fileName(t.path)}</span>
-            {t.dirty ? (
-              <>
-                <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-fg group-hover:hidden" />
-                <button
-                  title="关闭（有未保存的改动）"
-                  onClick={(e) => {
-                    e.stopPropagation()
-                    requestClose([t.key])
-                  }}
-                  className="hidden h-4 w-4 shrink-0 cursor-pointer items-center justify-center rounded text-muted hover:bg-hover hover:text-fg group-hover:flex"
-                >
-                  <X size={12} />
-                </button>
-              </>
-            ) : (
-              <button
-                title="关闭"
-                onClick={(e) => {
-                  e.stopPropagation()
-                  requestClose([t.key])
-                }}
-                className="flex h-4 w-4 shrink-0 cursor-pointer items-center justify-center rounded text-faint opacity-0 group-hover:opacity-100 hover:bg-hover hover:text-fg"
-              >
-                <X size={12} />
-              </button>
-            )}
+            {t.dirty && <span data-editor-dirty-dot className="h-1.5 w-1.5 shrink-0 rounded-full bg-fg group-hover:hidden" />}
+            <button
+              data-editor-tab-close
+              title={t.dirty ? '关闭（有未保存的改动）' : '关闭'}
+              aria-label={t.dirty ? `关闭 ${fileName(t.path)}（有未保存的改动）` : `关闭 ${fileName(t.path)}`}
+              onClick={(e) => {
+                e.stopPropagation()
+                requestClose([t.key])
+              }}
+              className={cx(
+                'h-4 w-4 shrink-0 cursor-pointer items-center justify-center rounded hover:bg-hover hover:text-fg',
+                t.dirty ? 'hidden text-muted group-hover:flex' : 'flex text-faint opacity-0 group-hover:opacity-100'
+              )}
+            >
+              <X size={12} />
+            </button>
           </div>
         ))}
         <div className="ml-auto flex shrink-0 items-center gap-1 pr-2">
@@ -333,7 +330,7 @@ export function EditorArea({ state, events }: { state: BridgeState | null; event
 
       {/* 提示条：冲突 / 保存失败 / 被外部改过 */}
       {active && cur && (cur.conflict || cur.error || cur.external) && (
-        <div className="flex shrink-0 items-center gap-2 border-b border-line bg-[#3d2b12] px-3 py-1.5 text-[11.5px] text-[#e3b341]">
+        <div className="flex min-w-0 shrink-0 flex-wrap items-center gap-2 border-b border-line bg-[#3d2b12] px-3 py-1.5 text-[11.5px] text-[#e3b341]">
           <AlertTriangle size={13} className="shrink-0" />
           {cur.conflict ? (
             <>
@@ -376,12 +373,12 @@ export function EditorArea({ state, events }: { state: BridgeState | null; event
       )}
 
       {/* 正文：编辑器常驻（切标签只换模型），不能编辑时用占位层盖住 */}
-      <div className="relative min-h-0 flex-1 bg-canvas">
+      <div data-editor-body className="relative min-h-0 min-w-0 flex-1 overflow-x-auto overflow-y-hidden bg-canvas">
         <div className={cx('absolute inset-0', !editable && 'invisible')}>
           <CodeEditor
             ref={codeRef}
             tabKey={active?.key ?? ''}
-            language={active ? languageOf(active.path) : 'plaintext'}
+            path={active?.path ?? ''}
             content={cur?.content ?? ''}
             contentSeq={cur?.seq ?? 0}
             readOnly={!editable}
@@ -403,15 +400,15 @@ export function EditorArea({ state, events }: { state: BridgeState | null; event
       </div>
 
       {/* 状态栏 */}
-      <div className="flex h-6 shrink-0 items-center gap-3 border-t border-line bg-panel px-3 text-[11px] text-muted">
+      <div className="flex h-6 min-w-0 shrink-0 items-center gap-3 overflow-hidden border-t border-line bg-panel px-3 text-[11px] text-muted">
         <span className="truncate">
           {wsName}
           <span className="text-faint"> / </span>
           {active?.path}
         </span>
         <div className="ml-auto flex shrink-0 items-center gap-3">
-          {cur?.eol && <span>{cur.eol.toUpperCase()}</span>}
-          {cur?.encoding && <span>{cur.encoding}</span>}
+          {cur?.eol && <span data-editor-meta>{cur.eol.toUpperCase()}</span>}
+          {cur?.encoding && <span data-editor-meta>{cur.encoding}</span>}
           {cur?.size !== undefined && <span>{formatBytes(cur.size)}</span>}
           {cur?.conflict ? (
             <span className="text-[#e3b341]">有冲突</span>
@@ -426,12 +423,12 @@ export function EditorArea({ state, events }: { state: BridgeState | null; event
       {/* 关未保存标签的确认 */}
       {pendingClose && (
         <div className="absolute inset-0 z-30 flex items-center justify-center bg-black/50">
-          <div className="w-[380px] rounded-lg border border-line bg-panel p-4 shadow-2xl">
+          <div className="w-[min(380px,calc(100vw-24px))] rounded-lg border border-line bg-panel p-4 shadow-2xl">
             <div className="text-[13px] text-fg">有没保存的改动</div>
             <div className="mt-1.5 text-xs leading-relaxed text-muted">
               要关闭的 {pendingClose.length} 个标签里有未保存的改动。关闭前要不要先保存？
             </div>
-            <div className="mt-4 flex justify-end gap-2">
+            <div className="mt-4 flex flex-wrap justify-end gap-2">
               <Button size="sm" variant="ghost" onClick={() => setPendingClose(null)}>
                 取消
               </Button>

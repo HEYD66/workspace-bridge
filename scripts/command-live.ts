@@ -182,7 +182,7 @@ try {
   const ui = await cdp()
   await sleep(1500)
   await ui.shot('00-start.png')
-  const ask = await mcp('wb_cmd_ask', 'ask-ai')
+  const ask = await mcp('wb_cmd_ask', 'afixture_key_ai')
   const auto = await mcp('wb_cmd_auto', 'auto-ai')
   const noexec = await mcp('wb_cmd_noexec', 'noexec-ai')
   clients.push(ask, auto, noexec)

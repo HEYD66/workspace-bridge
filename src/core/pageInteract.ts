@@ -148,8 +148,28 @@ export async function interactPage(o: {
       await wait(100)
     }
     if (!port) throw new ToolError('TIMEOUT', '浏览器启动超时')
-    const targets = await (await fetch('http://127.0.0.1:' + port + '/json/list', { signal: AbortSignal.timeout(5000) })).json() as { type: string; webSocketDebuggerUrl: string }[]
-    const target = targets.find((t) => t.type === 'page')
+    // DevToolsActivePort 可能早于首个页面出现。
+    // 5 秒是整段的总预算，和调用方的取消合并；连接被拒、返回不是 JSON 这类瞬时错误照样重试，最后统一报 SCREENSHOT_FAILED
+    let target: { webSocketDebuggerUrl: string } | undefined
+    const budget = AbortSignal.timeout(5000)
+    const signal = o.signal ? AbortSignal.any([o.signal, budget]) : budget
+    for (let i = 0; i < 50 && !target; i++) {
+      check()
+      if (proc.exitCode !== null) throw new ToolError('SCREENSHOT_FAILED', '浏览器提前退出')
+      try {
+        const response = await fetch('http://127.0.0.1:' + port + '/json/list', { signal })
+        const targets = await response.json() as unknown
+        if (Array.isArray(targets)) {
+          target = (targets as { type?: string; webSocketDebuggerUrl?: string }[])
+            .find((t) => t?.type === 'page' && typeof t.webSocketDebuggerUrl === 'string' && !!t.webSocketDebuggerUrl) as { webSocketDebuggerUrl: string } | undefined
+        }
+      } catch {
+        check()
+        if (budget.aborted) break
+      }
+      if (!target) await wait(50)
+    }
+    check()
     if (!target) throw new ToolError('SCREENSHOT_FAILED', '找不到隔离页面')
     cdp = await Cdp.connect(target.webSocketDebuggerUrl)
     const client = cdp

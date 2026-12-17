@@ -2,6 +2,7 @@
 import { Check, FolderPlus, MessageSquarePlus, Monitor } from 'lucide-react'
 import { useEffect, useRef, useState } from 'react'
 import type { BridgeState } from '../../../core/types'
+import { defaultPicked } from '../components/NewGroupChatDialog'
 import { Button, cx, EmptyState } from '../components/ui'
 import { addMessages, canAccess, newThread, wsChannel } from '../lib/groupChat'
 import { newChatKey } from '../lib/newChat'
@@ -47,7 +48,12 @@ export function NewChatView({ state, onOpen }: { state: BridgeState; onOpen: (ch
         }
       />
     )
-  const members = state.agents.filter((a) => canAccess(a, wsChannel(ws.id), all))
+  /** 能进这个项目的 AI（@ 的候选还是他们全部） */
+  const candidates = state.agents.filter((a) => canAccess(a, wsChannel(ws.id), all))
+  // 从这里建的群沿用项目主群聊现在的人：主群聊挑过参与的 AI，就只带他们，不是全项目（和「新建群聊」弹窗的默认一样）
+  const baseIds = defaultPicked(state, wsChannel(ws.id), candidates)
+  const members = baseIds.length ? candidates.filter((a) => baseIds.includes(a.id)) : candidates
+  const narrowed = members.length < candidates.length
   const online = members.filter((a) => state.presence.some((p) => p.agentId === a.id)).length
 
   return (
@@ -91,6 +97,7 @@ export function NewChatView({ state, onOpen }: { state: BridgeState; onOpen: (ch
         </h1>
         <div className="max-w-md text-center text-xs leading-relaxed text-muted">
           {members.length ? `${members.length} 个 AI 能看到这个会话，${online} 个在线。` : '还没有能访问这个项目的 AI。'}
+          {narrowed && `沿用这个项目主群聊挑的人（${members.map((a) => a.name).join('、')}）；要换人，用项目里的加号新建群聊。`}
           发出第一条消息时建会话，标题取消息的开头。
         </div>
       </div>
@@ -98,13 +105,14 @@ export function NewChatView({ state, onOpen }: { state: BridgeState; onOpen: (ch
         key={ws.id}
         state={state}
         channel={newChatKey(ws.id)}
-        members={members}
+        members={candidates}
         fresh={{
           placeholder: `说说要在「${ws.name}」里做什么；@名字 点名，@所有人 叫大家`,
           chip: `${ws.name} · 新会话`,
           resolve: async (text) => {
             if (made.current?.ws === ws.id) return made.current.channel
-            const channel = await newThread(ws.id, threadTitleFrom(text))
+            // 主群聊挑过人：新群一建出来就是这份名单；没挑过照旧不传（全项目的 AI 都参与）
+            const channel = await newThread(ws.id, narrowed ? { title: threadTitleFrom(text), participants: members.map((a) => a.id) } : threadTitleFrom(text))
             made.current = { ws: ws.id, channel }
             return channel
           }

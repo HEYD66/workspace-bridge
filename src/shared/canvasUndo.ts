@@ -143,9 +143,21 @@ export class CanvasUndoHistory {
     const changes = diffCanvasDocs(before, after)
     if (changes.length === 0) return
     const top = this.steps[this.steps.length - 1]
-    const recent = !!top && Math.abs(now - top.lastAt) <= this.mergeMs
+    let recent = !!top && Math.abs(now - top.lastAt) <= this.mergeMs
+    // 并进上一步的前提是接得上：同一样东西，上一笔的「改之后」得是这一笔的「改之前」。
+    // 接不上说明两笔中间有别人（AI）动过它。这时还并进去，留下的是更早的「改之前」，
+    // 撤销就会越过别人那一版直接退回去，把它抹掉。所以另起一步：撤销最近这步退回到别人那一版，
+    // 更早那步因为「之后又被改过」不会硬撤。
+    if (recent && top) {
+      const part = top.parts.get(workspaceId)
+      const broken = !!part && changes.some((c) => {
+        const had = part.get(`${c.kind}:${c.id}`)
+        return !!had && !same(c.kind, had.after, c.before)
+      })
+      if (broken) recent = false
+    }
     if (!recent && onlyPlacement(changes)) return
-    const step: UndoStep = recent ? top : { at: now, lastAt: now, parts: new Map() }
+    const step: UndoStep = recent && top ? top : { at: now, lastAt: now, parts: new Map() }
     if (!recent) this.steps.push(step)
     step.lastAt = Math.max(step.lastAt, now)
     let part = step.parts.get(workspaceId)

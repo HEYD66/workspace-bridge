@@ -4,7 +4,7 @@ import path from 'node:path'
 import crypto from 'node:crypto'
 import { normalizeMembers } from './accessScope'
 import { PRESET_ROLES } from './roles'
-import type { Agent, AuthMode, BridgeConfig, Role, TunnelConfig, WorkspaceInfo } from './types'
+import { NO_DEFAULT_WORKSPACE, type Agent, type AgentCreateExtra, type AgentPatch, type AuthMode, type BridgeConfig, type Role, type TunnelConfig, type WorkspaceInfo } from './types'
 
 export const AGENT_COLORS = ['#60a5fa', '#f472b6', '#34d399', '#fbbf24', '#a78bfa', '#f87171', '#22d3ee', '#fb923c']
 
@@ -153,9 +153,33 @@ type LegacyAgent = Agent & { tier?: unknown; execAllowed?: unknown; limits?: unk
  * 迁移：旧配置里在「能访问的工作区」勾过整台电脑（含旧版手动添加的「整台机器」）的，开关保持打开；没勾过的是关
  */
 function normalizeAgent(a: LegacyAgent, legacyMachineIds: Set<string>): Agent {
-  const { tier: _tier, execAllowed: _exec, limits: _limits, workspaceIds: _ids, machineAccess: _m, ...agent } = a
+  const { tier: _tier, execAllowed: _exec, limits: _limits, workspaceIds: _ids, machineAccess: _m, lite: _lite, toolMode: _tm, client: _cl, defaultWorkspace: _dw, duty: _duty, dutyChannel: _dc, ...agent } = a
   const ticked = (normalizeWorkspaceIds(a.workspaceIds) ?? []).some((id) => id === MACHINE_WORKSPACE_ID || legacyMachineIds.has(id))
-  return a.machineAccess === true || ticked ? { ...agent, machineAccess: true } : agent
+  return {
+    ...agent,
+    ...(a.machineAccess === true || ticked ? { machineAccess: true } : {}),
+    // 没设或 false 是完整档；true 是精简档；'chat' 或其他无法识别的值一律按最小权限「只群聊」收口，绝不静默放宽成完整档
+    ...(a.lite === undefined || a.lite === false ? {} : a.lite === true ? { lite: true } : { lite: 'chat' }),
+    // 按需加载只认严格的 'lazy'；别的值当没设（完整工具集一次全给，不会少给能力）
+    ...(a.toolMode === 'lazy' ? { toolMode: 'lazy' as const } : {}),
+    ...(a.client === 'gemini-web' || a.client === 'arena' ? { client: a.client } : {}),
+    ...normalizeAgentDefaults(a)
+  }
+}
+
+/**
+ * 默认项目、值守开关和旧版预设字段（都可以没有）。读旧配置不清字段、不推定已报到。
+ * 默认项目写了但认不得（不是非空字符串）时按「大厅，不选项目」算：没有这个字段是老身份的原有语义（跟界面当前项目），
+ * 认不得的值不能悄悄落回那个更宽的语义
+ */
+function normalizeAgentDefaults(a: { defaultWorkspace?: unknown; duty?: unknown; dutyChannel?: unknown }): Pick<Agent, 'defaultWorkspace' | 'duty' | 'dutyChannel'> {
+  const dw = a.defaultWorkspace
+  const ch = typeof a.dutyChannel === 'string' ? a.dutyChannel.trim().slice(0, 200) : ''
+  return {
+    ...(dw === undefined ? {} : { defaultWorkspace: typeof dw === 'string' && dw.trim() ? dw.trim().slice(0, 200) : NO_DEFAULT_WORKSPACE }),
+    ...(a.duty === true ? { duty: true } : {}),
+    ...(ch ? { dutyChannel: ch } : {})
+  }
 }
 
 /** 第一次读到权限精简前的配置时，原样留的那份副本的文件名（在数据目录里） */
@@ -276,12 +300,17 @@ export class ConfigStore {
   }
 
   update(patch: Partial<BridgeConfig>): BridgeConfig {
-    this.data = { ...this.data, ...patch }
-    if (!this.data.activeWorkspaceId) delete this.data.activeWorkspaceId
+    // 有一个新身份正在分两步发布（stageAgentJoin）：内存里那份还没落盘，这一刻别的保存不能插进来，免得把它顺带写下去
+    if (this.staged) throw new Error('配置正在准备一个新身份，这一刻不能保存别的改动')
+    // 先落盘，落成了才换掉内存里的那份、才通知。写不成的话这次改动就是没发生：
+    // 正在运行的工作台看到的和重开以后看到的是同一份，后面一次不相干的保存也不会把它顺带写下去
+    const next = { ...this.data, ...patch }
+    if (!next.activeWorkspaceId) delete next.activeWorkspaceId
     // 先写临时文件再改名，避免写一半断电损坏配置
     const tmp = this.file + '.tmp'
-    fs.writeFileSync(tmp, JSON.stringify(this.data, null, 2), 'utf8')
+    fs.writeFileSync(tmp, JSON.stringify(next, null, 2), 'utf8')
     fs.renameSync(tmp, this.file)
+    this.data = next
     this.onChange?.()
     return this.data
   }
@@ -380,9 +409,55 @@ export class ConfigStore {
     return this.data.agents.find((a) => a.id === id)
   }
 
-  /** 新身份一接入就有完全权限；machineAccess 不给 = 不能用整台电脑 */
-  addAgent(name: string, roleId?: string, machineAccess?: boolean): Agent {
+  /**
+   * 新身份一接入就有完全权限；machineAccess 不给 = 不能用整台电脑。
+   * extra：默认项目、值守开关、预设值守群（值的合法性由调用方先查，这里只收口成能存的样子）。
+   */
+  addAgent(name: string, roleId?: string, machineAccess?: boolean, extra?: AgentCreateExtra): Agent {
+    const { agent, patch } = this.buildAgent(name, roleId, machineAccess, extra)
+    this.update(patch)
+    return agent
+  }
+
+  /** 还没发布的新身份（stageAgentJoin）在内存里的那份配置；平时是 undefined */
+  private staged: BridgeConfig | undefined
+
+  /**
+   * 「创建并加入〈项目〉」专用（T-49），分两步发布：先把新身份和多了它一个人的名单只放进内存，磁盘上还没有；
+   * 调用方照着这份把入场记录、值守依据准备好，最后 publish() 用一次改名把身份和名单一起写下去，这一下才算授权。
+   * publish() 写不成，或者 discard()：内存回到原样，磁盘上从头到尾没出现过这个身份和这份权限。
+   * 整个过程要在同一段同步代码里走完；中间 update 一律拒绝
+   */
+  stageAgentJoin(name: string, roleId: string | undefined, machineAccess: boolean | undefined, extra: AgentCreateExtra | undefined, joinWorkspace: string): { agent: Agent; publish(): void; discard(): void } {
+    if (this.staged) throw new Error('上一个新身份还没建完')
+    const { agent, patch } = this.buildAgent(name, roleId, machineAccess, extra, joinWorkspace)
+    const before = this.data
+    const staged: BridgeConfig = { ...before, ...patch }
+    this.data = staged
+    this.staged = staged
+    const leave = (): boolean => {
+      if (this.staged !== staged) return false
+      this.staged = undefined
+      this.data = before
+      return true
+    }
+    return {
+      agent,
+      publish: () => {
+        if (!leave()) throw new Error('这个新身份已经放弃，不能再保存')
+        this.update(patch)
+      },
+      discard: () => void leave()
+    }
+  }
+
+  /**
+   * 拼出新身份和要写的那部分配置，不保存。joinWorkspace：把这个新身份加进这个受限项目的成员名单，和身份放在同一份里：
+   * 只加这一个人，名单里原有的人不动；项目现在对所有 AI 开放（没有名单）就不写名单，免得把它变成受限的
+   */
+  private buildAgent(name: string, roleId?: string, machineAccess?: boolean, extra?: AgentCreateExtra, joinWorkspace?: string): { agent: Agent; patch: Partial<BridgeConfig> } {
     if (roleId && !this.getRole(roleId)) throw new Error('职位不存在')
+    if (joinWorkspace && !this.listedWorkspace(joinWorkspace)) throw new Error('工作区不存在')
     const used = new Set(this.data.agents.map((a) => a.color))
     const color = AGENT_COLORS.find((c) => !used.has(c)) ?? AGENT_COLORS[this.data.agents.length % AGENT_COLORS.length]
     const agent: Agent = {
@@ -392,14 +467,30 @@ export class ConfigStore {
       token: newToken(),
       createdAt: Date.now(),
       ...(roleId ? { roleId } : {}),
-      ...(machineAccess === true ? { machineAccess: true } : {})
+      ...(machineAccess === true ? { machineAccess: true } : {}),
+      ...(extra ? normalizeAgentDefaults(extra) : {})
     }
-    this.update({ agents: [...this.data.agents, agent] })
-    return agent
+    const agents = [...this.data.agents, agent]
+    if (!joinWorkspace) return { agent, patch: { agents } }
+    const workspaces = this.data.workspaces.map((w) => (w.id === joinWorkspace && w.members && !w.members.includes(agent.id) ? { ...w, members: [...w.members, agent.id] } : w))
+    return { agent, patch: { agents, workspaces } }
   }
 
-  /** roleId 传空字符串表示取消职位 */
-  updateAgent(id: string, patch: Partial<Pick<Agent, 'name' | 'color' | 'roleId' | 'machineAccess'>>): Agent {
+  /**
+   * roleId 传空字符串表示取消职位。
+   * defaultWorkspace 传空字符串 = 去掉这个字段（回到原有语义：跟界面当前项目）；dutyChannel 传空字符串 = 清掉旧值守预设
+   */
+  updateAgent(id: string, patch: AgentPatch): Agent {
+    const next = this.previewAgent(id, patch)
+    this.update({ agents: this.data.agents.map((a) => (a.id === id ? next : a)) })
+    return next
+  }
+
+  /**
+   * 按 patch 算出这个身份改完以后的样子，不保存。字段规则和 updateAgent 是同一份（updateAgent 就是调它再保存）。
+   * bridge 要在新设置落盘之前知道改完以后值守去哪个群
+   */
+  previewAgent(id: string, patch: AgentPatch): Agent {
     const agent = this.getAgent(id)
     if (!agent) throw new Error('AI 不存在')
     if (patch.roleId && !this.getRole(patch.roleId)) throw new Error('职位不存在')
@@ -414,7 +505,33 @@ export class ConfigStore {
       if (patch.machineAccess === true) next.machineAccess = true
       else delete next.machineAccess
     }
-    this.update({ agents: this.data.agents.map((a) => (a.id === id ? next : a)) })
+    if (patch.lite !== undefined) {
+      if (patch.lite === false) delete next.lite
+      else if (patch.lite === true) next.lite = true
+      else next.lite = 'chat'
+    }
+    if (patch.toolMode !== undefined) {
+      if (patch.toolMode === 'lazy') next.toolMode = 'lazy'
+      else delete next.toolMode
+    }
+    if (patch.client !== undefined) {
+      if (patch.client === 'gemini-web' || patch.client === 'arena') next.client = patch.client
+      else delete next.client
+    }
+    if (patch.defaultWorkspace !== undefined) {
+      const v = typeof patch.defaultWorkspace === 'string' ? patch.defaultWorkspace.trim().slice(0, 200) : ''
+      if (v) next.defaultWorkspace = v
+      else delete next.defaultWorkspace
+    }
+    if (patch.duty !== undefined) {
+      if (patch.duty === true) next.duty = true
+      else delete next.duty
+    }
+    if (patch.dutyChannel !== undefined) {
+      const v = typeof patch.dutyChannel === 'string' ? patch.dutyChannel.trim().slice(0, 200) : ''
+      if (v) next.dutyChannel = v
+      else delete next.dutyChannel
+    }
     return next
   }
 

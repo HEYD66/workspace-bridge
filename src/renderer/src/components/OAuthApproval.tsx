@@ -92,7 +92,8 @@ function ApprovalDialog({
     try {
       let agentId = choice === NEW ? created.current : choice
       if (!agentId) {
-        const a = await window.bridge.createAgent(name.trim())
+        // 网页 AI 授权时新建的身份：默认项目是大厅（不选项目），和团队页新建外部身份一样
+        const a = await window.bridge.createAgent(name.trim(), undefined, undefined, { defaultWorkspace: 'none' })
         created.current = agentId = a.id
         setSel(a.id)
       }

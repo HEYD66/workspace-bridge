@@ -1,6 +1,11 @@
-// 群聊：侧栏频道列表 + 成员列表，主区消息流和输入框（.team/chat-contract.md「界面」）
-import { ArrowDown, ArrowUp, AtSign, Check, ChevronDown, ChevronRight, Copy, Crown, FileDiff, FolderOpen, ImagePlus, ListTodo, Loader2, Lock, MessageSquare, MessagesSquare, Quote as QuoteIcon, Reply, TextSelect, UserMinus, UserPlus, UserRound, Users, UsersRound, X } from 'lucide-react'
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type DragEvent, type KeyboardEvent, type MouseEvent, type ReactNode } from 'react'
+// 群聊：侧栏频道列表 + 成员列表，主区消息流和输入框
+import { MemberPicker } from '../components/MemberPicker'
+import { summaryPage } from '../lib/groupChat'
+import { DEFAULT_COMPACTION_SETTINGS, GROUP_KEEP_RECENT_LIMITS, GROUP_SUMMARY_LIMIT, type CompactionModelRef, type GroupSummaryInput, type GroupSummaryState } from '../../../core/types'
+import { isLocalUrl } from '../components/ModelProviders'
+import { eligibleIds, placeMemberPicker, sameIds, selectedMember, syncMemberDraft, type MemberDraft } from '../lib/memberPicker'
+import { ArrowDown, ArrowUp, AtSign, ChevronDown, ChevronRight, Copy, Crown, FileDiff, FolderOpen, ImagePlus, ListTodo, Loader2, Lock, MessageSquare, MessagesSquare, Quote as QuoteIcon, Reply, Split, TextSelect, UserMinus, UserPlus, UserRound, Users, UsersRound, X } from 'lucide-react'
+import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type DragEvent, type KeyboardEvent, type MouseEvent, type ReactNode } from 'react'
 import { ImageViewer, imageMenu, MessageImages, PendingImages } from '../components/ChatImages'
 import { useContextMenu, type MenuEntry } from '../components/ContextMenu'
 import { MemberStatusDot, MemberStatusLine } from '../components/MemberStatusBadge'
@@ -26,7 +31,7 @@ import {
   type ChatAttachment
 } from '../lib/chatImages'
 import type { Agent, BridgeState, GroupMessage, MemberStatus, Role, WorkspaceView } from '../../../core/types'
-import { Avatar, Badge, Button, ConfirmButton, cx, EmptyState, IconButton, PanelHeader, Segmented } from '../components/ui'
+import { Avatar, Badge, Button, ConfirmButton, cx, EmptyState, IconButton, InfoTip, PanelHeader, Segmented } from '../components/ui'
 import { clockTime, errText, toolLabel } from '../lib/format'
 import {
   addMessages,
@@ -48,6 +53,7 @@ import {
   markGroupChatRead,
   MAX_TEXT,
   memberName,
+  mentionCandidates,
   mentionOptions,
   mentionQuery,
   mentionsUser,
@@ -79,10 +85,14 @@ import {
 } from '../lib/groupChat'
 import { MARKDOWN_CLASS, renderMarkdown } from '../lib/markdown'
 import { navigate } from '../lib/nav'
+import { useRunningChats } from './ChatView'
 import { noHover } from '../lib/phone'
 import { showChanges } from '../lib/rightPanel'
 import { channelWorkspaceId } from '../lib/groupChat'
 import { editWorkspaceMembers } from '../lib/workspaceDialog'
+import { openNewGroupChat } from '../lib/groupChatDialog'
+import { getNav } from '../lib/nav'
+import { homeId } from '../lib/projects'
 
 function isOnline(state: BridgeState, agentId: string): boolean {
   return state.presence.some((p) => p.agentId === agentId && p.sessions > 0)
@@ -111,7 +121,7 @@ function copyText(text: string): Promise<void> {
 
 /**
  * 成员的右键菜单：@他、私聊、只看他的消息、复制名字（和行上的按钮做同样的事）；设为 / 取消这个频道的主脑；
- * 「分工明确」时另有 加入 / 移出子代理（team：这个 AI 现在的角色，和改名单要用的现有子代理、候选人）
+ * 「代理模式」时另有 加入 / 移出子代理（team：这个 AI 现在的角色，和改名单要用的现有子代理、候选人）
  */
 function memberMenu(
   a: Agent,
@@ -152,7 +162,7 @@ function memberMenu(
     '-',
     isLead
       ? { id: 'lead', label: '取消主脑（改回灵感激荡）', icon: <Crown size={13} />, run: () => setGroupChatLead(channel, null) }
-      : { id: 'lead', label: '设为主脑（分工明确）', icon: <Crown size={13} />, run: () => setGroupChatLead(channel, a.id) },
+      : { id: 'lead', label: '设为主脑（代理模式）', icon: <Crown size={13} />, run: () => setGroupChatLead(channel, a.id) },
     ...subEntry,
     ...partEntry
   ]
@@ -379,6 +389,270 @@ export function TaskThreadPane({ state, channel }: { state: BridgeState; channel
   return <ChannelPane key={channel} state={state} channel={channel} embedded />
 }
 
+type SummaryModelChoice = { model: CompactionModelRef; label: string }
+
+function SummaryEditor({ channel, edit, busy, publish, cancel }: {
+  channel: string
+  edit: boolean
+  busy: boolean
+  publish: (draft: GroupSummaryInput) => void
+  cancel: () => void
+}) {
+  const [models, setModels] = useState<SummaryModelChoice[]>([])
+  const [choice, setChoice] = useState(-1)
+  const [keep, setKeep] = useState('')
+  const [ready, setReady] = useState(edit)
+  const [settingsError, setSettingsError] = useState('')
+  const [meta, setMeta] = useState<GroupSummaryState>()
+  const [generating, setGenerating] = useState(false)
+  const [stale, setStale] = useState(false)
+  const [tooLong, setTooLong] = useState(false)
+  const request = useRef(0)
+  const running = useRef(false)
+  const [preview, setPreview] = useState<GroupSummaryState>()
+  const [draft, setDraft] = useState<GroupSummaryInput>()
+  const [error, setError] = useState('')
+  const keepRecent = Number(keep)
+  const { min, max } = GROUP_KEEP_RECENT_LIMITS
+  const valid = edit || (Number.isInteger(keepRecent) && keepRecent >= min && keepRecent <= max)
+  const selected = models[choice]
+  const locked = busy || generating || stale
+
+  useEffect(() => {
+    if (edit) return
+    let active = true
+    void Promise.all([window.bridge.listProviders(), window.bridge.llmGetCompactionSettings()]).then(([providers, settings]) => {
+      if (!active) return
+      const choices = providers.flatMap(p => {
+        if (p.kind === 'acp') return []
+        const ids = new Set(p.hasKey || isLocalUrl(p.baseUrl) ? p.models : [])
+        // 全局设置允许填写提供方未列出的自定义模型名。
+        if (settings.model?.providerId === p.id) ids.add(settings.model.modelId)
+        return [...ids].map(modelId => ({ model: { providerId: p.id, modelId }, label: p.name + ' · ' + modelId }))
+      })
+      const index = choices.findIndex(({ model }) => model.providerId === settings.model?.providerId && model.modelId === settings.model.modelId)
+      if (settings.model && index === -1) setSettingsError('全局总结模型暂不可用，已选择本地规则。')
+      setModels(choices)
+      setChoice(index)
+      setKeep(String(settings.groupKeepRecent))
+      setReady(true)
+    }).catch(() => {
+      if (!active) return
+      setSettingsError('未能读取总结设置，已选择本地规则。')
+      setKeep(String(DEFAULT_COMPACTION_SETTINGS.groupKeepRecent))
+      setReady(true)
+    })
+    return () => { active = false }
+  }, [edit])
+
+  useEffect(() => {
+    if (!ready || !valid) return
+    const id = ++request.current
+    const read = edit ? window.bridge.getGroupSummary(channel, 'edit')
+      : window.bridge.getGroupSummary(channel, true, { mode: 'meta', keepRecent })
+    void read.then(next => {
+      if (request.current !== id) return
+      if (edit) {
+        setPreview(next)
+        setDraft(next.draft)
+      } else setMeta(next)
+    }).catch(e => { if (request.current === id) setError(errText(e)) })
+    return () => { request.current++ }
+  }, [channel, ready, valid, edit, choice, keep])
+
+  const change = (nextChoice: number, nextKeep: string) => {
+    request.current++
+    running.current = false
+    setGenerating(false)
+    setMeta(undefined)
+    setStale(!!draft)
+    setChoice(nextChoice)
+    setKeep(nextKeep)
+    setError('')
+    setSettingsError('')
+  }
+
+  // 付费调用只从点击事件进入。切换方式、改参或关窗后，不再接收旧请求的结果。
+  const generate = async () => {
+    if (!meta?.canCompact || !valid || busy || running.current) return
+    if (draft && draft.text !== preview?.draft?.text && !window.confirm('重新生成会替换手动编辑的草稿，继续吗？')) return
+    const id = ++request.current
+    running.current = true
+    setGenerating(true)
+    setError('')
+    try {
+      const next = await window.bridge.getGroupSummary(channel, true, {
+        keepRecent, throughSeq: meta.throughSeq, baseRev: meta.baseRev,
+        ...(selected ? { mode: 'model', model: selected.model } : { mode: 'rules' })
+      })
+      if (id !== request.current) return
+      if (!next.draft) throw new Error('可压缩内容已变化，请重新打开弹窗。')
+      setPreview(next)
+      setDraft(next.draft)
+      setStale(false)
+      setTooLong(false)
+    } catch (e) {
+      if (id === request.current) setError(errText(e))
+    } finally {
+      if (id === request.current) {
+        running.current = false
+        setGenerating(false)
+      }
+    }
+  }
+
+  return <>
+    {!edit && ready && <>
+      <div className="mb-2 flex flex-wrap items-end gap-2 text-xs">
+        <label className="min-w-0 flex-1">本次总结方式
+          <select className="mt-1 h-8 w-full min-w-0 rounded border border-line bg-raised px-2" value={choice} disabled={busy}
+            onChange={e => change(Number(e.target.value), keep)}>
+            <option value={-1}>本地规则（免费）</option>
+            {models.map(({ label }, i) => <option key={i} value={i}>{label}</option>)}
+          </select>
+        </label>
+        <label>保留最新原文（条）
+          <input type="number" min={min} max={max} value={keep} disabled={busy} aria-invalid={!valid}
+            onChange={e => change(choice, e.target.value)}
+            className="mt-1 block h-8 w-28 rounded border border-line bg-raised px-2" />
+        </label>
+      </div>
+      {!valid && <p role="alert" className="mb-2 text-bad">请输入 {min}–{max} 之间的整数。</p>}
+      {settingsError && <p className="mb-2 text-warn">{settingsError}</p>}
+      {meta && <div className="mb-3 rounded-md border border-line-soft bg-raised p-3 leading-relaxed">
+        {meta.canCompact ? <strong>本次 #{meta.fromSeq}–#{meta.throughSeq} · {meta.pendingCount} 条公开正文 · {meta.pendingChars?.toLocaleString()} 字</strong>
+          : <span role="status">{meta.reason}</span>}
+        <div className="text-muted">保留最新 {meta.keepRecent} 条原文{meta.summary && ' · 已有第 ' + meta.baseRev + ' 版摘要，覆盖至 #' + meta.summary.throughSeq}</div>
+      </div>}
+      <p className="mb-2 text-xs leading-relaxed text-muted">{selected
+        ? '点击生成后，仅将本阶段全员可见的正文发给所选模型，可能产生费用。上一版摘要在本机合并。'
+        : '使用本地规则，无需调用模型。'}不删除历史，不改变未读。</p>
+      {stale && <p role="status" className="mb-2 text-warn">参数已变更，旧草稿仅供对照。请重新生成后再发布。</p>}
+      <div className="mb-3 flex justify-end">
+        <Button variant={draft ? 'default' : 'primary'} disabled={busy || generating || !valid || !meta?.canCompact} onClick={generate}>
+          {generating ? '正在压缩…' : draft ? '重新生成' : '开始压缩'}
+        </Button>
+      </div>
+    </>}
+    {!error && (!ready || generating || (valid && !(edit ? preview : meta))) &&
+      <div role="status" className="flex items-center gap-2 py-3 text-muted"><Loader2 size={14} className="animate-spin" />
+        {generating ? '正在生成草稿…' : edit ? '正在读取摘要…' : '正在读取压缩范围…'}</div>}
+    {error && <div role="alert" className="text-sm text-bad">{error}</div>}
+    {edit && preview && !draft && <p role="status" className="py-3 text-muted">该摘要已不可用。</p>}
+    {draft && preview && <>
+      <div className="mb-2 flex flex-wrap items-center justify-between gap-1 text-xs">
+        <strong className="break-all">{edit ? '修改已发布摘要' : preview.summaryMode === 'model' ? '由 ' + preview.modelLabel + ' 生成' : '本地规则生成'}</strong>
+        <span className="text-muted">范围 #{draft.fromSeq}–#{draft.throughSeq}</span>
+      </div>
+      {preview.fallbackReason && <p className="mb-2 text-warn" role="status">{preview.fallbackReason}。下方为本地规则草稿，尚未发布。可手动重试。</p>}
+      {preview.materialTrimmed && <p className="mb-2 text-warn">本阶段内容较长，模型使用了部分摘录，请核对关键结论。</p>}
+      <textarea aria-label="阶段摘要草稿" className="h-[30vh] w-full resize-y rounded-md border border-line bg-raised p-3 text-sm leading-relaxed" maxLength={GROUP_SUMMARY_LIMIT}
+        value={draft.text} readOnly={locked}
+        onPaste={e => {
+          const { selectionStart, selectionEnd } = e.currentTarget
+          if (draft.text.length - (selectionEnd - selectionStart) + e.clipboardData.getData('text/plain').replace(/\r\n/g, '\n').length > GROUP_SUMMARY_LIMIT) {
+            e.preventDefault()
+            setTooLong(true)
+          }
+        }}
+        onChange={e => { setTooLong(false); setDraft({ ...draft, text: e.target.value }) }} />
+      {tooLong && <p role="alert" className="mb-2 text-bad">粘贴后将超过 {GROUP_SUMMARY_LIMIT} 字，未插入内容。请精简后重试。</p>}
+      <div className="mb-3 flex justify-between text-xs text-muted"><span>发布前请核对，勿填写私聊或敏感内容。</span><span>{draft.text.length}/{GROUP_SUMMARY_LIMIT}</span></div>
+      <label className="flex items-center gap-2 text-sm"><input type="checkbox" disabled={locked} checked={draft.handoffApproved}
+        onChange={e => setDraft({ ...draft, handoffApproved: e.target.checked })} />允许作为新成员入群交接</label>
+      <div className="mt-4 flex justify-end gap-2">
+        <Button variant="ghost" disabled={busy} onClick={cancel}>取消</Button>
+        <Button variant="primary" disabled={locked || tooLong || !draft.text.trim() || draft.text.length > GROUP_SUMMARY_LIMIT} onClick={() => publish(draft)}>发布摘要</Button>
+      </div>
+    </>}
+  </>
+}
+
+function ContextDivider({ channel, seq, archived, rev }: { channel: string; seq: number; archived: boolean; rev?: number }) {
+  const [state, setState] = useState<GroupSummaryState>()
+  const [editor, setEditor] = useState<'edit' | 'preview'>()
+  const [history, setHistory] = useState<GroupMessage[]>()
+  const [open, setOpen] = useState(false)
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState('')
+  const dialog = useRef<HTMLDialogElement>(null)
+  const generation = useRef(0)
+  const summary = state?.summary
+  const suggest = state && !archived && state.suggest
+  useEffect(() => {
+    if (!window.bridge.getGroupSummary) return
+    const refresh = () => {
+      const id = ++generation.current
+      void window.bridge.getGroupSummary(channel).then(s => {
+        if (id === generation.current) setState(s)
+      }).catch(e => { if (id === generation.current) setError(errText(e)) })
+    }
+    refresh()
+    const off = window.bridge.onChanged(kind => { if (kind === 'providers') refresh() })
+    return () => { generation.current++; off() }
+  }, [channel, seq, rev])
+  const show = (action: () => Promise<void>) => {
+    setBusy(true)
+    setError('')
+    if (!dialog.current?.open) dialog.current?.showModal()
+    void action().catch(e => setError(errText(e))).finally(() => setBusy(false))
+  }
+  const preview = (edit: boolean) => {
+    setError('')
+    setEditor(edit ? 'edit' : 'preview')
+    dialog.current?.showModal()
+  }
+  const publish = (draft: GroupSummaryInput) => show(async () => {
+    const next = await window.bridge.publishGroupSummary(draft)
+    generation.current++
+    setState(next)
+    setOpen(true)
+    dialog.current?.close()
+  })
+  const earlier = (before: number) => show(async () => {
+    const rows = await summaryPage(channel, before)
+    if (!rows.length) throw new Error('没有更早的消息')
+    setHistory(rows)
+    dialog.current?.scrollTo(0, 0)
+  })
+  if (!window.bridge.getGroupSummary || (archived && !summary)) return null
+  return (
+    <div className="shrink-0 border-b border-line-soft bg-panel/40 px-4 py-1.5 text-xs">
+      <div className="flex flex-wrap items-center gap-2">
+        {summary && <button type="button" className="flex items-center gap-1 font-medium text-fg" aria-expanded={open} onClick={() => setOpen(!open)}>
+          {open ? <ChevronDown size={13} /> : <ChevronRight size={13} />}阶段摘要 · #{summary.fromSeq}–#{summary.throughSeq}
+        </button>}
+        {suggest && <span className="text-muted">新增 {state.count} 条，建议压缩上下文</span>}
+        <span className="h-px flex-1 bg-line" />
+        {!archived && <Button size="sm" variant="ghost" data-compact-chat disabled={busy} onClick={() => preview(false)}>压缩上下文</Button>}
+      </div>
+      {summary && open && <>
+        <div className="my-2 max-h-[22vh] overflow-auto whitespace-pre-wrap break-words rounded border border-line-soft bg-raised p-3 leading-relaxed">{summary.text}</div>
+        <div className="flex flex-wrap items-center gap-2 text-muted">
+          <span>第 {summary.rev} 版 · {summary.handoffApproved ? '允许新成员交接' : '仅原参与者'} · 历史资料，不是授权</span>
+          <Button size="sm" variant="ghost" disabled={busy} onClick={() => earlier(summary.throughSeq + 1)}>查看原文</Button>
+          {!archived && <Button size="sm" variant="ghost" disabled={busy} onClick={() => preview(true)}>修改摘要</Button>}
+        </div>
+      </>}
+      <dialog ref={dialog} aria-label={history ? '摘要原文' : '压缩上下文'} onCancel={e => { if (busy) e.preventDefault() }}
+        onClose={() => { setEditor(undefined); setHistory(undefined); setError('') }}
+        className="m-auto max-h-[85vh] w-[min(36rem,92vw)] overflow-auto rounded-xl border border-line bg-panel p-5 text-fg shadow-xl backdrop:bg-black/50">
+        <div className="mb-3 flex items-center justify-between gap-2">
+          <strong className="text-base">{history ? '摘要原文' : '压缩上下文'}</strong>
+          <Button size="sm" variant="ghost" disabled={busy} onClick={() => dialog.current?.close()}>关闭</Button>
+        </div>
+        {history && <div className="space-y-3">{history.map(m => <div key={m.id}>
+          <div className="text-xs text-muted">#{m.seq} · {m.from.name}{m.to ? ' · 私聊' : m.audience ? ' · 限定受众' : ''}</div>
+          <div className="whitespace-pre-wrap break-words text-sm">{m.text}</div>
+        </div>)}<Button size="sm" disabled={busy} onClick={() => earlier(history[0].seq)}>更早原文</Button></div>}
+        {editor && <SummaryEditor channel={channel} edit={editor === 'edit'} busy={busy} publish={publish} cancel={() => dialog.current?.close()} />}
+        {busy && <span role="status">处理中…</span>}
+        {error && <div role="alert" className="mt-2 text-sm text-bad">{error}</div>}
+      </dialog>
+    </div>
+  )
+}
+
 function ChannelPane({ state, channel, embedded }: { state: BridgeState; channel: string; embedded?: boolean }) {
   // 侧栏的「只看某个成员」是给群聊页用的，嵌在任务详情里时不跟着过滤
   const memberFilter = useMemberFilter()
@@ -399,7 +673,7 @@ function ChannelPane({ state, channel, embedded }: { state: BridgeState; channel
   const headers = useMemo(() => lastHeaders(rows.flatMap((r) => (r.kind === 'msg' ? [{ m: r.m, first: r.first }] : []))), [rows])
   // 你发完话到 AI 回话之间：参与的 AI 现在在干什么，摆在消息流最下面
   const liveEvents = useLiveEvents()
-  const live = liveActivity({ messages, members, status: state.memberStatus, events: liveEvents, now: Date.now(), leadId: info?.leadId, partIds: info?.partIds })
+  const live = liveActivity({ messages, members, status: state.memberStatus, events: liveEvents, now: Date.now(), leadId: info?.leadId, subIds: info?.subIds, partIds: info?.partIds })
   const liveKey = `${live.rows.map((r) => `${r.agentId}:${r.text}:${r.stepCount}`).join('|')}#${live.offline.length}`
   // 留在两次调用之间的那一行：到点了还没有新动作就重算一次，把它撤掉
   const [, relive] = useState(0)
@@ -505,6 +779,8 @@ function ChannelPane({ state, channel, embedded }: { state: BridgeState; channel
     setTimeout(() => setFlash((f) => (f === id ? undefined : f)), 1500)
   }
   const filterAgent = memberId ? state.agents.find((a) => a.id === memberId) : undefined
+  /** 另起的新群建好后切过去：在首页就留在首页，在群聊页就留在群聊页 */
+  const openChannel = (id: string): void => navigate(getNav().section === 'group' ? { section: 'group', id } : { section: 'overview', id: homeId({ kind: 'channel', channel: id }) })
   const online = members.filter((a) => isOnline(state, a.id)).length
   const title = info ? channelFullName(info) : lobby ? '大厅' : channel
   const lead = leadOf(state, channel)
@@ -521,13 +797,13 @@ function ChannelPane({ state, channel, embedded }: { state: BridgeState; channel
   const modeError = useModeError()
 
   return (
-    <div className="flex h-full min-h-0 flex-col" {...(embedded ? { 'data-task-thread-pane': channel } : {})}>
+    <div className="flex h-full min-h-0 flex-col" {...(embedded ? { 'data-tafixture_key_thread-pane': channel } : {})}>
       {!embedded && (
-      <div data-chat-header className="flex shrink-0 items-center gap-3 px-5 pt-3 pb-2">
+      <div data-chat-header className="flex shrink-0 flex-wrap items-center gap-x-3 gap-y-1.5 border-b border-line-soft bg-panel/50 px-4 pt-3 pb-2.5">
         {lobby ? <MessagesSquare size={17} className="shrink-0 text-muted" /> : info?.thread ? <MessageSquare size={17} className="shrink-0 text-muted" /> : <Users size={17} className="shrink-0 text-muted" />}
-        <div className="min-w-0 flex-1">
+        <div className="min-w-0 flex-[1_1_9rem]">
           <div className="flex items-center gap-2">
-            <span className="truncate text-[15px] font-semibold">{title}</span>
+            <span className="truncate text-[15px] font-semibold" title={title}>{title}</span>
             {memberId && (
               <Badge color={filterAgent?.color}>
                 只看 {memberName(memberId, state.agents)}
@@ -537,35 +813,50 @@ function ChannelPane({ state, channel, embedded }: { state: BridgeState; channel
               </Badge>
             )}
           </div>
-          <div className="truncate text-[11px] text-faint">
+          <div className="mt-0.5 truncate text-[11px] text-muted" title={partText ?? subText}>
             {lead
               ? subText
-                ? `分工明确：主脑 ${lead.name}，${subText}；子代理只和主脑 ${lead.name} 联系${lobby ? '' : '，活由主脑派'}；你不 @ 就只发给主脑`
-                : `分工明确：其他 AI 只和主脑 ${lead.name} 联系${lobby ? '' : '，活由主脑派'}；你不 @ 就只发给主脑`
+                ? `代理模式：主脑 ${lead.name}，${subText}；子代理只和主脑 ${lead.name} 联系${lobby ? '' : '，活由主脑派'}；你不 @ 就只发给主脑`
+                : `代理模式：其他 AI 只和主脑 ${lead.name} 联系${lobby ? '' : '，活由主脑派'}；你不 @ 就只发给主脑`
               : partText && !archived
                 ? partText
                 : lobby
                 ? '所有 AI 都在 · 私聊也在这里'
                 : archived
-                  ? '这个会话已归档：AI 看不到它，消息都留着'
+                  ? '这个群聊已归档：AI 看不到它，消息都留着'
                   : info?.thread
-                    ? '这个工作区里另开的会话，只有能访问这个工作区的 AI 能看到'
+                    ? '这个工作区里另开的群聊，只有能访问这个工作区的 AI 能看到'
                     : '这个工作区的频道，只有能访问它的 AI 能看到'}{' '}
             · {members.length} 个 AI，{online} 个在线
           </div>
         </div>
         {/* 谁在这个会话里：头像叠在一起，最多 6 个 */}
         {faces.length > 0 && (
-          <div data-chat-members className="flex shrink-0 items-center -space-x-1" title={`${parts?.picked ? '参与这个会话的 AI' : '能看到这个会话的 AI'}：${faces.map((a) => `${a.name}${isOnline(state, a.id) ? '' : '（离线）'}`).join('、')}`}>
+          <div data-chat-members className="flex shrink-0 items-center -space-x-1" title={`${parts?.picked ? '参与这个群聊的 AI' : '能看到这个群聊的 AI'}：${faces.map((a) => `${a.name}${isOnline(state, a.id) ? '' : '（离线）'}`).join('、')}`}>
             {faces.slice(0, 6).map((a) => (
               <Avatar key={a.id} name={a.name} color={a.color} size={20} />
             ))}
             {faces.length > 6 && <span className="pl-2 text-[11px] text-faint">+{faces.length - 6}</span>}
           </div>
         )}
+        {/* 另起一个群：同一件事翻篇。大厅、任务的线、已归档的群没有这个按钮 */}
+        {!archived && !lobby && info && !info.task && channelWorkspaceId(channel) && (
+          <Button
+            size="sm"
+            data-start-over
+            title={`另起一个群：接着「${title}」往下聊。新群默认沿用这里的 AI，你写一条开场，旧记录不带过去`}
+            onClick={() => {
+              const wsId = channelWorkspaceId(channel)
+              if (wsId) openNewGroupChat({ workspaceId: wsId, from: channel, onCreated: openChannel })
+            }}
+          >
+            <Split size={12} /> 另起一个群
+          </Button>
+        )}
         {!archived && <ModeSwitch state={state} channel={channel} members={members} lead={lead} />}
       </div>
       )}
+      {info && <ContextDivider key={channel + ':' + (info.floor ?? 0)} channel={channel} seq={lastSeq} archived={archived} rev={info.summaryRev} />}
       {modeError && !embedded && (
         <div className="shrink-0 px-4">
           <ErrorLine text={`切换干活方式失败：${modeError}`} />
@@ -604,7 +895,7 @@ function ChannelPane({ state, channel, embedded }: { state: BridgeState; channel
                   info?.task
                     ? '派活、认领、交付、审查会自动记在这里。你在这里说的话，这条任务的执行者和派活的人能看到；别的 AI 看不到。'
                     : lead
-                    ? `现在是「分工明确」：你发的消息不 @ 就只有主脑 ${lead.name} 收到，@名字 再加上谁，@所有人 ${subs?.picked ? '主脑和子代理都看到' : '全员都看到'}。${subs?.picked ? '子代理' : '其他 AI'} 发的只有主脑和你看得到。`
+                    ? `现在是「代理模式」：你发的消息不 @ 就只有主脑 ${lead.name} 收到，@名字 再加上谁，@所有人 ${subs?.picked ? '主脑和子代理都看到' : '全员都看到'}。${subs?.picked ? '子代理' : '其他 AI'} 发的只有主脑和你看得到。`
                     : lobby
                     ? '大厅里发的消息所有 AI 都能看到；用 @名字 点名，或者「私聊给…」只发给一个 AI。'
                     : '这里发的消息只有能访问这个工作区的 AI 能看到；用 @名字 点名。私聊在大厅里。'
@@ -640,12 +931,14 @@ function ChannelPane({ state, channel, embedded }: { state: BridgeState; channel
             {loaded && !memberId && <LiveStrip view={live} />}
           </div>
         </div>
-        {newCount > 0 && (
+        {(newCount > 0 || !atBottom) && (
           <button
+            type="button"
+            aria-label={newCount ? `跳到最新的 ${newCount} 条消息` : '回到最新消息'}
             onClick={toBottom}
-            className="absolute bottom-3 left-1/2 flex -translate-x-1/2 cursor-pointer items-center gap-1 rounded-full bg-accent px-3 py-1 text-xs font-medium text-[#111111] shadow-lg hover:opacity-90"
+            className={cx('absolute bottom-3 left-1/2 flex -translate-x-1/2 cursor-pointer items-center gap-1.5 rounded-full border px-3 py-1.5 text-xs font-medium whitespace-nowrap shadow-lg', newCount ? 'border-accent bg-accent text-shell' : 'border-line bg-raised text-muted hover:text-fg')}
           >
-            {newCount} 条新消息 <ArrowDown size={12} />
+            {newCount ? `${newCount} 条新消息` : '回到最新'} <ArrowDown size={12} />
           </button>
         )}
       </div>
@@ -679,25 +972,56 @@ function Elapsed({ since }: { since: number }) {
   return <span className="shrink-0 text-faint tabular-nums">{s < 60 ? `${s} 秒` : s < 3600 ? `${Math.floor(s / 60)} 分 ${s % 60} 秒` : `${Math.floor(s / 3600)} 小时 ${Math.floor((s % 3600) / 60)} 分`}</span>
 }
 
-/** 消息流最下面：你发完话到 AI 回话之间，参与的 AI 现在在干什么（lib/liveActivity.ts） */
+/** 消息流最下面：你发完话到 AI 回话之间，参与的 AI 现在在干什么（lib/liveActivity.ts）。
+ *  正在跑的内置 AI / 本机代理旁边有「停下」：只停它这一轮，不影响别的 AI */
 function LiveStrip({ view }: { view: LiveView }) {
+  const runningChats = useRunningChats()
+  const [stopping, setStopping] = useState<Record<string, 'asked' | 'failed'>>({})
+  useEffect(() => {
+    // 停下来了：状态从「已请求」换掉
+    setStopping((s) => {
+      const next = { ...s }
+      for (const id of Object.keys(next)) if (next[id] === 'asked' && !runningChats.includes(id)) delete next[id]
+      return next
+    })
+  }, [runningChats])
   if (!view.rows.length && !view.offline.length) return null
   const off = view.offline
+  const stop = (id: string) => {
+    setStopping((s) => ({ ...s, [id]: 'asked' }))
+    window.bridge.stopChat(id).catch(() => setStopping((s) => ({ ...s, [id]: 'failed' })))
+  }
   return (
     <div data-chat-live className="mt-4 space-y-2 px-2">
-      {view.rows.map((r) => (
-        <div key={r.agentId} data-live-agent={r.agentId} data-live-kind={r.kind} className="flex items-start gap-1.5 text-xs">
+      {view.rows.map((r) => {
+        // 内置 AI / 本机代理在回话但这会儿没调工具：活动流里看不出来，按对话状态说「正在回复」
+        const replying = runningChats.includes(r.agentId) && !r.busy
+        return (
+        <div key={r.agentId} data-live-agent={r.agentId} data-live-kind={replying ? 'replying' : r.kind} className="flex items-start gap-1.5 text-xs">
           <Avatar name={r.name} color={r.color} size={18} />
           <div className="min-w-0 flex-1">
             <div className="flex items-center gap-1.5">
               <span className="shrink-0 font-medium" style={{ color: r.color }}>
                 {r.name}
               </span>
-              {r.busy ? <Loader2 size={11} className="shrink-0 animate-spin text-accent" /> : <span className={cx('h-1.5 w-1.5 shrink-0 rounded-full', r.kind === 'stale' ? 'bg-warn' : r.kind === 'waiting' ? 'bg-ok' : 'bg-muted')} />}
-              <span data-live-text className={cx('min-w-0 truncate', r.kind === 'stale' ? 'text-warn' : 'text-muted')}>
-                {r.text}
+              {r.busy || replying ? <Loader2 size={11} className="shrink-0 animate-spin text-accent" /> : <span className={cx('h-1.5 w-1.5 shrink-0 rounded-full', r.kind === 'stale' ? 'bg-warn' : r.kind === 'waiting' ? 'bg-ok' : 'bg-muted')} />}
+              <span data-live-text className={cx('min-w-0 truncate', r.kind === 'stale' && !replying ? 'text-warn' : 'text-muted')}>
+                {replying ? '正在回复' : r.text}
               </span>
-              {r.since !== undefined && <Elapsed since={r.since} />}
+              {r.since !== undefined && !replying && <Elapsed since={r.since} />}
+              {runningChats.includes(r.agentId) &&
+                (stopping[r.agentId] === 'asked' ? (
+                  <span data-live-stop-state className="shrink-0 text-faint">已请求停下这一轮…</span>
+                ) : (
+                  <button
+                    data-live-stop={r.agentId}
+                    title="只停下它当前这一轮回复，不影响别的 AI；已经做完的操作不会撤销"
+                    onClick={() => stop(r.agentId)}
+                    className="shrink-0 cursor-pointer rounded px-1 text-[11px] text-bad hover:bg-hover"
+                  >
+                    {stopping[r.agentId] === 'failed' ? '停下没成功，再试' : '停下'}
+                  </button>
+                ))}
             </div>
             {r.stepCount > 0 && (
               <div data-live-steps className="truncate text-[11px] text-faint">
@@ -707,7 +1031,8 @@ function LiveStrip({ view }: { view: LiveView }) {
             )}
           </div>
         </div>
-      ))}
+        )
+      })}
       {view.more > 0 && <div className="pl-6 text-[11px] text-faint">还有 {view.more} 个 AI 在干活</div>}
       {off.length > 0 && (
         <div data-live-offline className="pl-6 text-[11px] text-faint">
@@ -724,18 +1049,18 @@ function ArchivedBar({ channel }: { channel: string }) {
   const [err, setErr] = useState('')
   return (
     <div className="flex shrink-0 items-center gap-3 border-t border-line px-4 py-3 text-xs text-muted">
-      <span className="min-w-0 flex-1">这个会话已归档，不能发言。恢复后 AI 能重新看到它。{err && <span className="ml-2 text-bad">{err}</span>}</span>
+      <span className="min-w-0 flex-1">这个群聊已归档，不能发言。恢复后 AI 能重新看到它。{err && <span className="ml-2 text-bad">{err}</span>}</span>
       <Button size="sm" onClick={() => void window.bridge.archiveGroupChatThread(channel, false).then(() => setErr(''), (e) => setErr(errText(e)))}>
-        恢复会话
+        恢复群聊
       </Button>
     </div>
   )
 }
 
 /**
- * 干活方式开关：灵感激荡（都在群里说）/ 分工明确（选一个 AI 当主脑，再挑子代理）。
- * 点「分工明确」后先选主脑、挑子代理（默认全选），点「开始」才生效；
- * 已经是分工明确时，换主脑立即生效，改子代理在选择器里点「确定」生效
+ * 干活方式开关：灵感激荡（都在群里说）/ 代理模式（选一个 AI 当主脑，再挑子代理）。
+ * 点「代理模式」后先选主脑、挑子代理（默认全选），点「开始」才生效；
+ * 已经是代理模式时，换主脑立即生效，改子代理在选择器里点「确定」生效
  */
 function ModeSwitch({ state, channel, members, lead }: { state: BridgeState; channel: string; members: Agent[]; lead: Agent | undefined }) {
   const [choosing, setChoosing] = useState(false)
@@ -755,7 +1080,9 @@ function ModeSwitch({ state, channel, members, lead }: { state: BridgeState; cha
     }
   }
   const leadMode = !!lead || choosing
-  const leadId = lead?.id ?? pendLead
+  const pendingLead = selectedMember(members, pendLead)
+  const leadId = lead?.id ?? pendingLead?.id
+  const lostLead = choosing && !lead && !!pendLead && !pendingLead
   const candidates = members.filter((a) => a.id !== leadId)
   const candidateIds = candidates.map((a) => a.id)
   const current = subsOf(state, channel, members)
@@ -767,37 +1094,28 @@ function ModeSwitch({ state, channel, members, lead }: { state: BridgeState; cha
   const membersWs = membersWsId ? (state.workspaces ?? []).find((w) => w.id === membersWsId) : undefined
   const canEditMembers = !!membersWs && membersWs.kind !== 'machine'
   // 选择器里现在勾着的（还没开始分工时：没动过就照参与讨论的名单，没挑过是全选）
-  const checked = lead ? (current?.ids ?? []) : (pendSubs ?? (parts?.picked ? parts.ids : candidateIds)).filter((id) => id !== pendLead)
+  const checked = lead ? (current?.ids ?? []) : eligibleIds(candidateIds, pendSubs ?? (parts?.picked ? parts.ids : candidateIds))
   return (
-    <div className="flex shrink-0 items-center gap-2">
+    <div data-mode-row className="flex min-w-0 max-w-full flex-wrap items-center gap-x-2 gap-y-1.5">
       {leadMode && (
-        <label className="flex items-center gap-1 text-[11px] text-muted">
-          <Crown size={12} className="text-warn" />
-          主脑
-          <select
-            aria-label="主脑"
-            disabled={busy}
-            value={leadId}
-            onChange={(e) => {
-              const id = e.target.value
-              if (!id) return
-              if (lead) void run(() => setGroupChatLead(channel, id))
-              else setPendLead(id)
-            }}
-            className={cx('h-6 max-w-36 cursor-pointer rounded border bg-canvas px-1 text-xs text-fg outline-none', leadId ? 'border-line' : 'border-warn')}
-          >
-            {!leadId && <option value="">选一个 AI…</option>}
-            {members.map((a) => (
-              <option key={a.id} value={a.id}>
-                {a.name}
-                {isOnline(state, a.id) ? '' : '（离线）'}
-              </option>
-            ))}
-          </select>
-        </label>
+        <ChatPicker
+          kind="lead"
+          state={state}
+          candidates={members}
+          checked={leadId ? [leadId] : []}
+          disabled={busy}
+          pending={!lead}
+          onApply={([id]) => {
+            if (!memberIds.includes(id)) return
+            if (lead && id !== lead.id) void run(() => setGroupChatLead(channel, id))
+            else if (!lead) setPendLead(id)
+          }}
+        />
       )}
+      {lostLead && <span role="status" className="text-xs text-warn">原主脑已不在群内，请重新选择</span>}
       {leadMode && (
-        <SubPicker
+        <ChatPicker
+          key={leadId}
           state={state}
           candidates={candidates}
           checked={checked}
@@ -810,7 +1128,7 @@ function ModeSwitch({ state, channel, members, lead }: { state: BridgeState; cha
         />
       )}
       {!leadMode && members.length > 0 && (
-        <SubPicker
+        <ChatPicker
           kind="parts"
           state={state}
           candidates={members}
@@ -824,9 +1142,11 @@ function ModeSwitch({ state, channel, members, lead }: { state: BridgeState; cha
         <Button
           size="sm"
           variant="primary"
-          disabled={busy || !pendLead}
-          title={pendLead ? '按选好的主脑和子代理开始分工' : '先选一个主脑'}
-          onClick={() => void run(() => setGroupChatLead(channel, pendLead, subsToSave(checked, candidateIds)))}
+          disabled={busy || !pendingLead}
+          title={pendingLead ? '按选好的主脑和子代理开始分工' : '先选一个主脑'}
+          onClick={() => {
+            if (!busy && pendingLead) void run(() => setGroupChatLead(channel, pendingLead.id, subsToSave(checked, candidateIds)))
+          }}
         >
           开始
         </Button>
@@ -846,7 +1166,7 @@ function ModeSwitch({ state, channel, members, lead }: { state: BridgeState; cha
         value={leadMode ? 'lead' : 'brainstorm'}
         options={[
           { value: 'brainstorm', label: '灵感激荡', title: '参与的 AI 在这个频道里一起讨论，每条消息他们都看得到；谁参与在左边的「参与」里挑，不挑就是都参与' },
-          { value: 'lead', label: '分工明确', title: '选一个 AI 当主脑、再挑子代理：子代理只和主脑联系，活由主脑派' }
+          { value: 'lead', label: '代理模式', title: '你把事情交给一个主脑，主脑再分派给你挑的子代理：子代理只和主脑联系，活由主脑派' }
         ]}
         onChange={(v) => {
           if (busy) return
@@ -862,15 +1182,22 @@ function ModeSwitch({ state, channel, members, lead }: { state: BridgeState; cha
           }
         }}
       />
+      {/* 两种干活方式各是什么：原来只在按钮的悬停提示里，键盘和手机看不到 */}
+      <span data-mode-info className="flex items-center">
+        <InfoTip label="说明：干活方式">
+          <div>灵感激荡：参与的 AI 在这个频道里一起讨论，每条消息他们都看得到。谁参与在左边的「参与」里挑，不挑就是都参与。</div>
+          <div>代理模式：你把任务交给主脑，主脑再分派给你选的 AI。子代理只和主脑联系，活由主脑派。</div>
+        </InfoTip>
+      </span>
     </div>
   )
 }
 
 /**
- * 子代理选择器：按钮上写现在几个，点开是一张可以勾的名单，点「确定」才交出去。
+ * 主脑单选，参与成员和子代理多选后点确定。
  * pending：分工还没开始（点了确定只是先记下，等「开始」）
  */
-function SubPicker({
+function ChatPicker({
   kind = 'subs',
   state,
   candidates,
@@ -879,8 +1206,8 @@ function SubPicker({
   pending,
   onApply
 }: {
-  /** subs：分工明确的子代理；parts：灵感激荡里参与讨论的 AI（至少留一个） */
-  kind?: 'subs' | 'parts'
+  /** 主脑单选，子代理可为空，参与讨论的 AI 至少留一个 */
+  kind?: 'subs' | 'parts' | 'lead'
   state: BridgeState
   candidates: Agent[]
   checked: string[]
@@ -888,107 +1215,180 @@ function SubPicker({
   pending: boolean
   onApply: (ids: string[]) => void
 }) {
-  const [open, setOpen] = useState(false)
-  const [sel, setSel] = useState<string[]>(checked)
+  const [editing, setEditing] = useState<MemberDraft | null>(null)
+  const open = !!editing && !disabled
+  const draft = open ? syncMemberDraft(editing, candidates.map((a) => a.id), checked) : null
+  // 只在 ID 集合变化时更新基线，不能等到 effect 才过滤已经离群的成员。
+  if (draft !== editing) setEditing(draft)
+  const popupId = useId()
+  const trigger = useRef<HTMLButtonElement>(null)
+  const keyboardOpen = useRef(false)
+  const returning = useRef(false)
+  const close = () => {
+    returning.current = true
+    setEditing(null)
+  }
+  // 确认后可能在等待主进程时暂时禁用按钮，恢复时不要抢走用户已经移到别处的焦点。
+  useLayoutEffect(() => {
+    if (!returning.current || disabled || open) return
+    returning.current = false
+    if (document.activeElement === document.body) trigger.current?.focus({ preventScroll: true })
+  }, [disabled, open])
   const box = useRef<HTMLDivElement>(null)
+  const list = useRef<HTMLDivElement>(null)
+  const opts = useRef<HTMLDivElement>(null)
+  // fixed 越过主区的 overflow 裁剪，同时留在手机外壳内，保持 Tab 顺序和触屏样式。
+  useLayoutEffect(() => {
+    const button = trigger.current, panel = list.current, options = opts.current
+    if (!open || !button || !panel || !options) return
+    const viewport = window.visualViewport
+    const place = (): void => {
+      const view = viewport ?? { offsetLeft: 0, offsetTop: 0, width: window.innerWidth, height: window.innerHeight }
+      panel.style.maxWidth = `${Math.max(1, view.width - 16)}px`
+      const fixed = panel.scrollHeight + panel.offsetHeight - panel.clientHeight - options.offsetHeight
+      const pos = placeMemberPicker(button.getBoundingClientRect(), view, panel.offsetWidth, fixed)
+      panel.dataset.side = pos.side
+      panel.style.left = `${pos.left}px`
+      panel.style.top = `${pos.top}px`
+      panel.style.maxHeight = `${pos.maxHeight}px`
+      options.style.maxHeight = `${pos.listHeight}px`
+    }
+    place()
+    if (keyboardOpen.current) panel.querySelector<HTMLInputElement>('input[type=search]')?.focus({ preventScroll: true })
+    const observer = new ResizeObserver(place)
+    observer.observe(button.closest('[data-chat-header]') ?? button)
+    observer.observe(button)
+    observer.observe(panel)
+    window.addEventListener('resize', place)
+    viewport?.addEventListener('resize', place)
+    viewport?.addEventListener('scroll', place)
+    return () => {
+      observer.disconnect()
+      window.removeEventListener('resize', place)
+      viewport?.removeEventListener('resize', place)
+      viewport?.removeEventListener('scroll', place)
+    }
+  }, [open])
   useEffect(() => {
     if (!open) return
-    const close = (e: globalThis.MouseEvent) => {
-      if (box.current && !box.current.contains(e.target as Node)) setOpen(false)
+    const dismiss = (e: Event) => {
+      if (!box.current?.contains(e.target as Node)) setEditing(null)
     }
-    const key = (e: globalThis.KeyboardEvent) => {
-      if (e.key === 'Escape') setOpen(false)
-    }
-    document.addEventListener('mousedown', close)
-    document.addEventListener('keydown', key)
+    document.addEventListener('pointerdown', dismiss, true)
+    document.addEventListener('focusin', dismiss)
     return () => {
-      document.removeEventListener('mousedown', close)
-      document.removeEventListener('keydown', key)
+      document.removeEventListener('pointerdown', dismiss, true)
+      document.removeEventListener('focusin', dismiss)
     }
   }, [open])
   const all = candidates.length > 0 && checked.length === candidates.length
-  const dirty = sel.length !== checked.length || sel.some((id) => !checked.includes(id))
+  const dirty = draft && !sameIds(draft.selected, draft.base)
   const parts = kind === 'parts'
+  const single = kind === 'lead'
+  const selectedLead = single ? selectedMember(candidates, checked[0] ?? null) : undefined
+  const label = single ? '主脑' : parts ? '参与的 AI' : '子代理'
   return (
-    <div ref={box} className="relative">
+    <div ref={box} className="min-w-0 max-w-full" onKeyDown={(e) => {
+      if (!open || e.key !== 'Escape' || e.nativeEvent.isComposing || e.keyCode === 229) return
+      e.preventDefault()
+      e.stopPropagation()
+      close()
+    }}>
       <button
+        ref={trigger}
         type="button"
-        aria-label={parts ? '参与的 AI' : '子代理'}
-        {...(parts ? { 'data-part-picker': '' } : { 'data-sub-picker': '' })}
+        aria-controls={open ? popupId : undefined}
+        aria-haspopup="dialog"
+        aria-expanded={open}
+        aria-label={label}
+        {...(single ? { 'data-lead-picker': '' } : parts ? { 'data-part-picker': '' } : { 'data-sub-picker': '' })}
         disabled={disabled}
-        title={parts ? '挑哪些 AI 参与这个频道的讨论：没选中的收不到这里的消息' : disabled ? '先选主脑' : '挑哪些 AI 当子代理：没选中的不参与这次分工'}
-        onClick={() => {
-          setSel(checked)
-          setOpen((o) => !o)
+        title={single ? selectedLead?.name ?? '选择主脑' : parts ? '挑哪些 AI 参与这个频道的讨论：没选中的收不到这里的消息' : disabled ? '先选主脑' : '挑哪些 AI 当子代理：没选中的不参与这次分工'}
+        onClick={(e) => {
+          keyboardOpen.current = e.detail === 0
+          setEditing(open ? null : syncMemberDraft(null, candidates.map((a) => a.id), checked))
         }}
         className={cx(
-          'flex h-6 cursor-pointer items-center gap-1 rounded border border-line bg-canvas px-1.5 text-xs text-fg outline-none hover:bg-hover disabled:cursor-default disabled:opacity-40',
+          'flex h-6 max-w-full cursor-pointer items-center gap-1 rounded border border-line bg-canvas px-1.5 text-xs whitespace-nowrap text-fg hover:bg-hover focus-visible:outline-accent disabled:cursor-default disabled:opacity-40',
           open && 'bg-hover'
         )}
       >
-        <UsersRound size={12} className="text-accent" />
-        <span className="text-[11px] text-muted">{parts ? '参与' : '子代理'}</span>
-        <span>{candidates.length === 0 ? '无' : all ? `全部 ${candidates.length}` : `${checked.length}/${candidates.length}`}</span>
+        {single ? (
+          <>
+            <Crown size={12} className="text-warn" />
+            <span className="text-[11px] text-muted">主脑</span>
+            <span className="max-w-28 truncate">{selectedLead?.name ?? '选择 AI'}</span>
+            {selectedLead && !isOnline(state, selectedLead.id) && <span className="text-[10px] text-faint">离线</span>}
+          </>
+        ) : (
+          <>
+            <UsersRound size={12} className="text-accent" />
+            <span className="text-[11px] text-muted">{parts ? '参与' : '子代理'}</span>
+            <span>{candidates.length === 0 ? '无' : all ? `全部 ${candidates.length}` : `${checked.length}/${candidates.length}`}</span>
+          </>
+        )}
         <ChevronDown size={11} className="text-muted" />
       </button>
-      {open && (
-        <div data-sub-list className="absolute top-7 right-0 z-30 w-60 rounded-md border border-line bg-raised p-1.5 shadow-lg">
-          <div className="flex items-center justify-between px-1.5 pb-1 text-[11px] text-muted">
-            <span>{parts ? '勾上的参与讨论' : '勾上的是子代理'}</span>
-            <span className="flex gap-2">
-              <button type="button" className="cursor-pointer hover:text-fg" onClick={() => setSel(candidates.map((a) => a.id))}>
-                全选
-              </button>
-              <button type="button" className="cursor-pointer hover:text-fg" onClick={() => setSel([])}>
-                全不选
-              </button>
+      {draft && (
+        <div
+          ref={list}
+          id={popupId}
+          role="dialog"
+          aria-label={`选择${label}`}
+          data-sub-list
+          className="fixed z-40 w-72 overflow-y-auto overscroll-contain rounded-lg border border-line bg-raised p-2 shadow-xl"
+        >
+          {!single && <div className="flex items-center justify-between px-1.5 pb-1 text-[11px] text-muted">
+            <span className="flex items-center gap-1">
+              {parts ? '勾上的参与讨论' : '勾上的是子代理'}
+              <InfoTip>
+                {parts
+                  ? '没勾的 AI：别的 AI @ 不到它，它在这里发的只有你看到；你点名它，那句话照样送到。全选时，以后新加进来的 AI 也参与。'
+                  : '没勾的 AI 在这里发的只有你看到。全选时，以后新加进来的 AI 也算子代理。'}
+              </InfoTip>
             </span>
-          </div>
-          <div className="max-h-64 overflow-auto">
-            {candidates.length === 0 && <div className="px-1.5 py-2 text-xs text-muted">{parts ? '这个频道里还没有 AI。' : '这个频道里除了主脑没有别的 AI。'}</div>}
-            {candidates.map((a) => {
-              const on = sel.includes(a.id)
-              return (
-                <button
-                  type="button"
-                  key={a.id}
-                  role="checkbox"
-                  aria-checked={on}
-                  data-sub-option={a.id}
-                  onClick={() => setSel((cur) => (cur.includes(a.id) ? cur.filter((id) => id !== a.id) : [...cur, a.id]))}
-                  className="flex w-full cursor-pointer items-center gap-2 rounded px-1.5 py-1 text-left hover:bg-hover"
+          </div>}
+          {draft.updated && <div role="status" className="mb-1 rounded bg-warn/10 px-2 py-1 text-[11px] text-warn">
+            {dirty ? '名单已更新，已合并你的更改，请核对。' : '名单已更新，已同步最新成员。'}
+            {dirty && <button type="button" className="cursor-pointer underline underline-offset-2"
+              onClick={() => setEditing({ ...draft, selected: draft.base, updated: false })}>使用最新名单</button>}
+          </div>}
+          <MemberPicker
+            mode={kind}
+            agents={candidates}
+            sel={draft.selected}
+            listRef={opts}
+            online={(id) => isOnline(state, id)}
+            empty={kind === 'subs' ? '这个频道里除了主脑没有别的 AI。' : '这个频道里还没有 AI。'}
+            onChange={(ids) => {
+              if (!single) return setEditing({ ...draft, selected: ids })
+              close()
+              onApply(ids)
+            }}
+          />
+          {!single && (
+            <>
+              <div className="mt-1 border-t border-line px-1.5 pt-1.5 text-[11px] leading-relaxed text-faint">
+                {parts ? '没勾的收不到这个频道的消息；你点名它的那一句照样送到。至少留一个。' : '没勾的不参与：主脑 @ 不到它、不能给它派活。'}
+              </div>
+              <div data-sub-actions className="mt-1.5 flex justify-end gap-1.5 px-1">
+                <Button size="sm" variant="ghost" onClick={close}>
+                  取消
+                </Button>
+                <Button
+                  size="sm"
+                  variant="primary"
+                  disabled={!dirty || (parts && draft.selected.length === 0)}
+                  onClick={() => {
+                    close()
+                    onApply(draft.selected)
+                  }}
                 >
-                  <span className={cx('flex h-3.5 w-3.5 shrink-0 items-center justify-center rounded-sm border', on ? 'border-accent bg-accent text-[#0d1117]' : 'border-line')}>
-                    {on && <Check size={10} strokeWidth={3} />}
-                  </span>
-                  <Avatar name={a.name} color={a.color} size={18} />
-                  <span className={cx('min-w-0 flex-1 truncate text-xs', !on && 'text-muted')}>{a.name}</span>
-                  {!isOnline(state, a.id) && <span className="shrink-0 text-[10px] text-faint">离线</span>}
-                </button>
-              )
-            })}
-          </div>
-          <div className="mt-1 border-t border-line px-1.5 pt-1.5 text-[11px] leading-relaxed text-faint">
-            {parts
-              ? '没勾的不参与：这个频道的消息它收不到，别的 AI @ 不到它，它在这里发的只有你看到；你点名它照样送到。至少留一个。全选时，以后新加进来的 AI 也参与。'
-              : '没勾的不参与：主脑 @ 不到它、不能给它派活，它在这里发的只有你看到。全选时，以后新加进来的 AI 也算子代理。'}
-          </div>
-          <div className="mt-1.5 flex justify-end gap-1.5 px-1">
-            <Button size="sm" variant="ghost" onClick={() => setOpen(false)}>
-              取消
-            </Button>
-            <Button
-              size="sm"
-              variant="primary"
-              disabled={!dirty || (parts && sel.length === 0)}
-              onClick={() => {
-                setOpen(false)
-                onApply(candidates.map((a) => a.id).filter((id) => sel.includes(id)))
-              }}
-            >
-              {pending ? '选好了' : '确定'}
-            </Button>
-          </div>
+                  {pending ? '选好了' : '确定'}
+                </Button>
+              </div>
+            </>
+          )}
         </div>
       )}
     </div>
@@ -1037,7 +1437,7 @@ function replyTo(m: GroupMessage): void {
 
 function Markdown({ text }: { text: string }) {
   const html = useMemo(() => renderMarkdown(text), [text])
-  return <div className={MARKDOWN_CLASS} dangerouslySetInnerHTML={{ __html: html }} />
+  return <div data-chat-markdown className={MARKDOWN_CLASS} dangerouslySetInnerHTML={{ __html: html }} />
 }
 
 /** 一张卡片里先列这么多个文件 */
@@ -1210,7 +1610,7 @@ function MessageItem({
         </span>
       )}
       {scope && (
-        <span className="inline-flex max-w-60 items-center gap-0.5 truncate rounded bg-hover px-1 text-[10px] text-muted" title="「分工明确」时发的：只有这些成员、发的人和你看得到">
+        <span className="inline-flex max-w-60 items-center gap-0.5 truncate rounded bg-hover px-1 text-[10px] text-muted" title="「代理模式」时发的：只有这些成员、发的人和你看得到">
           <Crown size={9} className="shrink-0" />
           {scope}
         </span>
@@ -1347,6 +1747,10 @@ export function Composer({
   const upd = (patch: Parameters<typeof setDraft>[1]) => setDraft(channel, patch)
   const lobby = channel === LOBBY
   const text = draft.text
+  const length = text.trim().length
+  const overLimit = length > MAX_TEXT
+  const mentionId = useId()
+  const mentionList = useRef<HTMLDivElement>(null)
   const [caret, setCaret] = useState(0)
   const [menuIndex, setMenuIndex] = useState(0)
   /** 按了 Esc 关掉的 @ 位置；光标离开这个 @ 后失效 */
@@ -1395,12 +1799,22 @@ export function Composer({
     el.style.height = `${Math.min(el.scrollHeight, 200)}px`
   }, [text])
 
+  const info = fresh ? undefined : channelInfo(state, channel)
   const q = mentionQuery(text, caret)
+  // 候选只列本群的 AI：挑过参与的人、选过子代理的群里，名单外的 AI 不出现（手打名字照旧送得到）。
   // 不截掉候选成员：大于 7 个 AI 时，「所有人」会占一个位置，固定 slice 会把列表末尾的在线成员隐藏掉。
   // 菜单本身可滚动，键盘上下仍然可以遍历全部候选。
-  const options = q && q.start !== dismissed ? mentionOptions(members, q.query) : []
-  const menuOpen = options.length > 0
+  const options = q && q.start !== dismissed ? mentionOptions(mentionCandidates(members, info), q.query) : []
+  const menuOpen = !picking && options.length > 0
   const sel = Math.min(menuIndex, options.length - 1)
+  useLayoutEffect(() => {
+    if (!menuOpen) return
+    const list = mentionList.current
+    const row = list?.children[sel] as HTMLElement | undefined
+    if (!list || !row) return
+    if (row.offsetTop < list.scrollTop) list.scrollTop = row.offsetTop
+    else if (row.offsetTop + row.offsetHeight > list.scrollTop + list.clientHeight) list.scrollTop = row.offsetTop + row.offsetHeight - list.clientHeight
+  }, [menuOpen, sel])
 
   const syncCaret = () => setCaret(ref.current?.selectionStart ?? 0)
 
@@ -1419,10 +1833,7 @@ export function Composer({
     const t = text.trim()
     const imgs = images
     if (!canSend(t, imgs.length) || sending) return
-    if (t.length > MAX_TEXT) {
-      setErr(`消息太长了（${t.length.toLocaleString('en-US')} 字），最多 ${MAX_TEXT.toLocaleString('en-US')} 字。`)
-      return
-    }
+    if (t.length > MAX_TEXT) return // 输入框内实时显示超出字数
     setSending(true)
     setErr('')
     const keep = draft
@@ -1444,7 +1855,12 @@ export function Composer({
   }
 
   const onKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>) => {
-    if (e.nativeEvent.isComposing) return
+    if (e.nativeEvent.isComposing || e.keyCode === 229) return
+    if (e.key === 'Escape' && picking) {
+      e.preventDefault()
+      setPicking(false)
+      return
+    }
     if (menuOpen) {
       if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
         e.preventDefault()
@@ -1452,7 +1868,7 @@ export function Composer({
         setMenuIndex((sel + d + options.length) % options.length)
         return
       }
-      if (e.key === 'Enter' || e.key === 'Tab') {
+      if (!e.shiftKey && (e.key === 'Enter' || e.key === 'Tab')) {
         e.preventDefault()
         choose(options[sel])
         return
@@ -1474,25 +1890,24 @@ export function Composer({
   const toAgent = draft.to ? state.agents.find((a) => a.id === draft.to) : undefined
   const reply = draft.replyTo
   const lead = fresh ? undefined : leadOf(state, channel)
-  const info = fresh ? undefined : channelInfo(state, channel)
   // 这条消息谁会收到：写在输入框下面那一行里
   const audience = fresh
-    ? { text: fresh.chip, tip: '发出第一条消息时建会话。新会话默认是「灵感激荡」：能访问这个项目的 AI 都看得到；建好后可以在会话上面改成「分工明确」' }
+    ? { text: fresh.chip, tip: '发出第一条消息时建会话。新会话默认是「灵感激荡」：能访问这个项目的 AI 都看得到；建好后可以在会话上面改成「代理模式」' }
     : lobby && draft.to
       ? { text: `私聊给 ${memberName(draft.to, state.agents)}`, tip: '只有你和对方能看到' }
       : lead
-        ? { text: `分工明确 · 发给主脑 ${lead.name}`, tip: `不 @ 就只有主脑收到；@名字 再加上谁，@所有人 ${info?.subIds ? '主脑和子代理都看到' : '全员都看到'}` }
+        ? { text: `代理模式 · 发给主脑 ${lead.name}`, tip: `不 @ 就只有主脑收到；@名字 再加上谁，@所有人 ${info?.subIds ? '主脑和子代理都看到' : '全员都看到'}` }
         : info?.task
           ? { text: `任务 ${info.task.ref} 的线`, tip: '这条任务的执行者和派活的人能看到，别的 AI 看不到' }
           : info?.partIds
-            ? { text: `灵感激荡 · ${info.partIds.length} 个 AI 参与`, tip: '只有参与讨论的 AI 能看到；你 @ 别的 AI 也会送到它那里。谁参与在会话上面的「参与」里挑' }
+            ? { text: `灵感激荡 · ${info.partIds.length} 个 AI 参与`, tip: '只有参与讨论的 AI 能看到，输入 @ 也只列它们；手打别的 AI 的名字，这句话照旧会送到它那里。谁参与在群聊上面的「参与」里挑' }
             : { text: '灵感激荡 · 全员可见', tip: lobby ? '所有 AI 都能看到；@名字 点名' : '能访问这个项目的 AI 都能看到；@名字 点名' }
 
   return (
     <div data-composer className="shrink-0 px-6 pt-1 pb-4">
       {/* 会话里和消息栏一样宽；「新会话」页上面只有一句居中的标题，输入框照旧窄一点、居中 */}
       <div className={cx('relative mx-auto', fresh ? 'max-w-3xl' : 'max-w-[1280px]')}>
-        {err && <div className="mb-2 text-xs text-bad">{err}</div>}
+        {err && <div role="alert" className="mb-2 rounded-lg bg-bad/10 px-3 py-2 text-xs break-words text-bad">{err}</div>}
         {(reply || (lobby && draft.to)) && (
           <div className="mb-1.5 flex flex-wrap items-center gap-1.5 text-xs">
             {lobby && draft.to && (
@@ -1515,17 +1930,19 @@ export function Composer({
         )}
 
         {menuOpen && (
-          <div role="listbox" className="absolute bottom-full left-0 z-20 mb-1 max-h-64 w-64 overflow-y-auto rounded-md border border-line bg-raised py-1 shadow-lg">
+          <div ref={mentionList} id={mentionId} role="listbox" aria-label="选择要提及的成员" data-mention-menu className="absolute bottom-full left-0 z-20 mb-1 max-h-[min(16rem,35vh)] w-64 max-w-full overflow-y-auto overscroll-contain rounded-lg border border-line bg-raised py-1 shadow-lg">
             {options.map((o, i) => (
               <div
                 key={o.id}
                 role="option"
+                id={`${mentionId}-${i}`}
+                data-mention-option={o.id}
                 aria-selected={i === sel}
                 onMouseDown={(e) => {
                   e.preventDefault()
                   choose(o)
                 }}
-                onMouseEnter={() => setMenuIndex(i)}
+                onMouseMove={() => setMenuIndex(i)}
                 className={cx('flex cursor-pointer items-center gap-2 px-2.5 py-1 text-[13px]', i === sel && 'bg-accent/15')}
               >
                 {o.id === '*' ? <AtSign size={16} className="text-muted" /> : <Avatar name={o.label} color={o.color ?? USER_COLOR} size={18} />}
@@ -1537,7 +1954,7 @@ export function Composer({
         )}
 
         {picking && (
-          <div className="absolute bottom-full left-0 z-20 mb-1 w-64 overflow-hidden rounded-md border border-line bg-raised py-1 shadow-lg">
+          <div className="absolute bottom-full left-0 z-20 mb-1 max-h-[min(18rem,40vh)] w-64 max-w-full overflow-y-auto overscroll-contain rounded-md border border-line bg-raised py-1 shadow-lg">
             <div className="px-2.5 py-1 text-[11px] text-faint">{lobby ? '私聊给…（只有你和对方能看到）' : '私聊给…（私聊在大厅里，选了会切过去）'}</div>
             {state.agents.length === 0 && <div className="px-2.5 py-1 text-xs text-muted">还没有 AI</div>}
             {state.agents.map((a) => (
@@ -1567,10 +1984,14 @@ export function Composer({
           onDragOver={onDragOver}
           onDragLeave={() => setDragging(false)}
           onDrop={onDrop}
-          className={cx('rounded-2xl border border-line bg-raised px-3 pt-2.5 pb-2 shadow-sm focus-within:border-faint', dragging && 'border-dashed border-accent bg-accent/5')}
+          className={cx('rounded-2xl border bg-raised px-3 pt-2.5 pb-2 shadow-sm transition-colors', overLimit ? 'border-bad/70' : 'border-line focus-within:border-accent/60', dragging && 'border-dashed border-accent bg-accent/5')}
         >
           <textarea
             id="group-composer"
+            aria-label="群聊消息"
+            aria-controls={menuOpen ? mentionId : undefined}
+            aria-activedescendant={menuOpen ? `${mentionId}-${sel}` : undefined}
+            aria-invalid={overLimit}
             ref={ref}
             rows={1}
             value={text}
@@ -1636,15 +2057,22 @@ export function Composer({
                 <Lock size={14} />
               </IconButton>
             )}
-            <span data-audience title={audience.tip} className="ml-1 flex min-w-0 items-center gap-1 truncate rounded-full border border-line px-2 py-0.5 text-[11px] text-muted">
-              {lead ? <Crown size={11} className="shrink-0 text-warn" /> : lobby && draft.to ? <Lock size={11} className="shrink-0 text-accent" /> : null}
+            <span data-audience title={audience.tip} className={cx('ml-1 flex min-w-0 items-center gap-1 truncate rounded-full border px-2 py-0.5 text-[11px]', lobby && draft.to ? 'border-accent/30 bg-accent/10 text-accent' : lead ? 'border-warn/30 bg-warn/10 text-warn' : 'border-line text-muted')}>
+              {lobby && draft.to ? <Lock size={11} className="shrink-0" /> : lead ? <Crown size={11} className="shrink-0" /> : null}
               <span className="truncate">{audience.text}</span>
             </span>
             <span className="flex-1" />
+            {length >= MAX_TEXT * 0.9 ? (
+              <span role="status" className={cx('mr-1 shrink-0 text-[11px] tabular-nums', overLimit ? 'text-bad' : 'text-warn')}>
+                {overLimit ? `超出 ${length - MAX_TEXT} 字` : `${length} / ${MAX_TEXT}`}
+              </span>
+            ) : (
+              <span data-send-hint className="mr-2 shrink-0 text-[11px] text-muted">{menuOpen ? '↑ ↓ 选择 · Tab 确认' : 'Enter 发送 · Shift+Enter 换行'}</span>
+            )}
             <button
               title="发送（Enter）。Shift+Enter 换行，@ 选成员，Esc 取消引用 / 私聊"
               aria-label="发送"
-              disabled={!canSend(text, images.length) || sending}
+              disabled={!canSend(text, images.length) || sending || overLimit}
               onClick={() => void send()}
               className="flex h-8 w-8 shrink-0 cursor-pointer items-center justify-center rounded-full bg-fg text-shell transition-opacity hover:opacity-90 disabled:cursor-default disabled:opacity-30"
             >

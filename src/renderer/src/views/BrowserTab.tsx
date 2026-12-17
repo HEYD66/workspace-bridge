@@ -3,7 +3,7 @@
 // 指纹：网页先停在空白页，等主进程把指纹装好（prepareBrowserTab）才去加载真正的地址，不然第一页看到的是真实硬件。
 import { Activity, ArrowLeft, ArrowRight, Copy, Eraser, ExternalLink, FileDiff, Files, Fingerprint, Globe, ListTodo, MapPin, MoreHorizontal, Network, RotateCw, SlidersHorizontal, SquareTerminal, Wrench, X } from 'lucide-react'
 import { createElement, useEffect, useRef, useState, type KeyboardEvent, type ReactNode } from 'react'
-import { cx, Switch } from '../components/ui'
+import { cx, InfoTip, Switch } from '../components/ui'
 import type { BrowserStatus } from '../../../shared/api'
 import { errText, timeAgo } from '../lib/format'
 import { BROWSER_PARTITION } from '../../../shared/browser'
@@ -321,7 +321,10 @@ function BrowserSettings() {
       <div className="mt-1.5 rounded-lg bg-raised px-3 py-2.5">
         <div className="flex items-center gap-2 text-[12.5px] text-fg">
           <Network size={14} className="shrink-0 text-muted" />
-          <span className="min-w-0 flex-1">网络</span>
+          <span className="flex min-w-0 flex-1 items-center gap-1">
+            网络
+            <InfoTip label="说明：网络">想让它单独走一个节点（比如千面的节点端口），把那个端口的地址填在下面。DNS 由代理那一头去查，检测站看到的 DNS 才和出口一致。</InfoTip>
+          </span>
         </div>
         <div data-browser-network-state className="mt-1.5 text-[11.5px] leading-relaxed text-muted">
           {!network ? '读取中…' : <>现在网页{route || '怎么走没查到'}。WebRTC 不走代理的 UDP 已禁用，不会漏出真实 IP。</>}
@@ -351,7 +354,6 @@ function BrowserSettings() {
             保存
           </button>
         </div>
-        <div className="mt-1.5 text-[11px] leading-relaxed text-faint">想让它单独走一个节点（比如千面的节点端口），把那个端口的地址填在这里。DNS 由代理那一头去查，检测站看到的 DNS 才和出口一致。</div>
       </div>
       <div className="mt-1.5 rounded-lg bg-raised px-3 py-2.5">
         <label className="flex cursor-pointer items-center gap-2 text-[12.5px] text-fg">

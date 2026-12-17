@@ -3,7 +3,7 @@ import { useEffect, useMemo, useState } from 'react'
 import type { RemoteViewStatus } from '../../../shared/api'
 import { encodeQr, qrSvgPath } from '../../../shared/qr'
 import { clockTime, errText, timeAgo } from '../lib/format'
-import { Badge, Button, ConfirmButton, CopyButton, cx, IconButton, Switch } from './ui'
+import { Badge, Button, ConfirmButton, CopyButton, cx, IconButton, InfoTip, Switch } from './ui'
 
 export const REMOTE_VIEW_LABEL: Record<RemoteViewStatus['state'], string> = { off: '已关闭', connecting: '远端连接中…', on: '远端查看中', error: '远端查看出错' }
 const BADGE: Record<RemoteViewStatus['state'], { label: string; color?: string }> = {
@@ -102,6 +102,11 @@ export function RemoteViewCard({ className }: { className?: string }) {
       <div className="flex items-center gap-2">
         <Smartphone size={15} className="text-accent" />
         <span className="text-[13px] font-medium">远端查看</span>
+        <InfoTip>
+          <p>用手机或平板的浏览器打开这个工作台：看群聊和实时活动、回答任务里等你决定的问题、点「全部停下」。功能和这个窗口一样，包括终端和设置。</p>
+          <p>默认关着。每次开启都是新链接；关闭或换链接后，旧链接和已经打开的页面立刻失效。</p>
+          <p>要弹出电脑上的窗口的几个操作（添加工作区、导入技能包、导入导出备份、导出审计和诊断、在资源管理器里显示）在远端页面里会提示只能在电脑上做。</p>
+        </InfoTip>
         <Badge color={badgeNow.color}>
           {status.state === 'connecting' && <Loader2 size={10} className="animate-spin" />}
           {badgeNow.label}
@@ -122,16 +127,14 @@ export function RemoteViewCard({ className }: { className?: string }) {
           </Button>
         )}
       </div>
-      <p className="mt-1.5 text-xs leading-relaxed text-muted">
-        用手机或平板的浏览器打开这个工作台：看群聊和实时活动、回答任务里等你决定的问题、点「全部停下」，功能和这个窗口一样，包括终端和设置。
-        <span className="text-warn">拿到链接的人就能操作这台电脑</span>，所以默认关着；每次开启都是新链接，关闭或换链接后，旧链接和已经打开的页面立刻失效。
-      </p>
+      {/* 解释收在标题旁边的 ⓘ 里；这句风险一直留着 */}
+      <p className="mt-1.5 text-xs leading-relaxed text-warn">拿到链接的人就能操作这台电脑。</p>
       <div className="mt-3 space-y-2" data-remote-options>
         <div className="text-[11px] font-medium text-muted">从哪里能打开（至少开一个{on && !remote ? '；改了会马上换链接，已经打开的页面要重新进' : ''}）</div>
         <label className={cx('flex items-start gap-3 text-xs', !(remote || busy) && 'cursor-pointer')}>
           <span className={cx('min-w-0 flex-1 leading-relaxed', (remote || busy) && 'opacity-60')}>
             <span className="text-fg">公网链接</span>
-            <span className="ml-1.5 text-muted">在哪个网络都能打开，走 Cloudflare 的临时地址（https）。</span>
+            <InfoTip className="ml-1">在哪个网络都能打开，走 Cloudflare 的临时地址（https）。</InfoTip>
           </span>
           <Switch
             data-remote-opt="tunnel"
@@ -146,11 +149,11 @@ export function RemoteViewCard({ className }: { className?: string }) {
         <label className={cx('flex items-start gap-3 text-xs', !(remote || busy) && 'cursor-pointer')}>
           <span className={cx('min-w-0 flex-1 leading-relaxed', (remote || busy) && 'opacity-60')}>
             <span className="text-fg">局域网</span>
-            <span className="ml-1.5 text-muted">
-              手机和这台电脑连同一个 Wi‑Fi / 路由器时直接打开，不经过外网，更快。
-              <span className="text-warn">是 http，不加密：同一个网络里的人能截到链接，别在公共 Wi‑Fi 上开。</span>
-              第一次开 Windows 防火墙可能会问，要选「允许」（专用网络）。
-            </span>
+            <InfoTip className="ml-1">
+              <p>手机和这台电脑连同一个 Wi‑Fi / 路由器时直接打开，不经过外网，更快。</p>
+              <p>第一次开 Windows 防火墙可能会问，要选「允许」（专用网络）。</p>
+            </InfoTip>
+            <span className="ml-1.5 text-warn">http 不加密，同一个网络里的人能截到链接：别在公共 Wi‑Fi 上开。</span>
           </span>
           <Switch
             data-remote-opt="lan"
@@ -165,12 +168,12 @@ export function RemoteViewCard({ className }: { className?: string }) {
         <label className={cx('flex items-start gap-3 border-t border-line-soft pt-2 text-xs', !(remote || busy) && 'cursor-pointer')}>
           <span className={cx('min-w-0 flex-1 leading-relaxed', (remote || busy) && 'opacity-60')}>
             <span className="text-fg">重启后保留</span>
-            <span className="ml-1.5 text-muted">
-              工作台重启（比如换新版本）以后自己接着开，链接和手机上已经打开的页面照旧能用，不用回到电脑前重新开。
-              <span className="text-warn">口令会存在这台电脑上，链接一直有效到你点「关闭」或「换链接」。</span>
-              电脑关机再开机后公网地址会换（临时地址留不住），局域网链接不变。
-              {on && wantTunnel && !keep && !remote && ' 现在打开这一项，公网地址会马上换一次，之后重启就不变了。'}
-            </span>
+            <InfoTip className="ml-1">
+              <p>工作台重启（比如换新版本）以后自己接着开，链接和手机上已经打开的页面照旧能用，不用回到电脑前重新开。</p>
+              <p>电脑关机再开机后公网地址会换（临时地址留不住），局域网链接不变。</p>
+            </InfoTip>
+            <span className="ml-1.5 text-warn">口令会存在这台电脑上，链接一直有效到你点「关闭」或「换链接」。</span>
+            {on && wantTunnel && !keep && !remote && <span className="ml-1.5 text-muted">现在打开这一项，公网地址会马上换一次，之后重启就不变了。</span>}
           </span>
           <Switch data-remote-keep aria-label="重启后保留" checked={keep} disabled={remote || !!busy} onChange={(next) => void setKeep(next)} />
         </label>
@@ -197,7 +200,7 @@ export function RemoteViewCard({ className }: { className?: string }) {
             <span className="selectable min-w-0 flex-1 truncate font-mono text-xs text-fg" title={reveal ? status.link : '点右边的眼睛显示完整链接和二维码'}>
               {reveal ? status.link : masked(status.link)}
             </span>
-            <IconButton title={reveal ? '遮住口令和二维码' : '显示完整链接和二维码'} onClick={() => setReveal((v) => !v)}>
+            <IconButton title={reveal ? '遮住口令和二维码' : '显示完整链接和二维码（默认遮住：防投屏、截图时露出去）'} onClick={() => setReveal((v) => !v)}>
               {reveal ? <EyeOff size={14} /> : <Eye size={14} />}
             </IconButton>
             <CopyButton text={status.link} label="复制链接" />
@@ -205,7 +208,7 @@ export function RemoteViewCard({ className }: { className?: string }) {
               <RefreshCw size={13} /> {busy === 'renew' ? '更换中…' : '换链接'}
             </Button>
           </div>
-          {reveal ? (
+          {reveal && (
             <div className="mt-2.5 flex items-center gap-3">
               <QrImage text={status.link} />
               <div className="text-[11px] leading-relaxed text-muted">
@@ -214,8 +217,6 @@ export function RemoteViewCard({ className }: { className?: string }) {
                 二维码和链接是同一个东西，别截图发到群里。
               </div>
             </div>
-          ) : (
-            <div className="mt-1.5 text-[11px] text-faint">口令和二维码默认遮住（防投屏、截图时露出去），点眼睛显示。</div>
           )}
         </div>
       )}
@@ -236,7 +237,7 @@ export function RemoteViewCard({ className }: { className?: string }) {
                     {reveal ? u : masked(u)}
                   </span>
                   {i === 0 && (
-                    <IconButton title={reveal ? '遮住口令和二维码' : '显示完整链接和二维码'} onClick={() => setReveal((v) => !v)}>
+                    <IconButton title={reveal ? '遮住口令和二维码' : '显示完整链接和二维码（默认遮住：防投屏、截图时露出去）'} onClick={() => setReveal((v) => !v)}>
                       {reveal ? <EyeOff size={14} /> : <Eye size={14} />}
                     </IconButton>
                   )}
@@ -244,7 +245,7 @@ export function RemoteViewCard({ className }: { className?: string }) {
                 </div>
               ))}
               {lanUrls.length > 1 && <div className="mt-1.5 text-[11px] text-faint">这台电脑有 {lanUrls.length} 个网络地址（虚拟机、VPN 也算）。一般是 192.168 开头的那个；打不开就换一个试。</div>}
-              {reveal && lanUrl ? (
+              {reveal && lanUrl && (
                 <div className="mt-2.5 flex items-center gap-3">
                   <QrImage text={lanUrl} />
                   <div className="text-[11px] leading-relaxed text-muted">
@@ -253,8 +254,6 @@ export function RemoteViewCard({ className }: { className?: string }) {
                     打不开多半是防火墙没放行，或者路由器开了「设备隔离」。
                   </div>
                 </div>
-              ) : (
-                !status.link && <div className="mt-1.5 text-[11px] text-faint">口令和二维码默认遮住（防投屏、截图时露出去），点眼睛显示。</div>
               )}
             </>
           )}
@@ -279,9 +278,6 @@ export function RemoteViewCard({ className }: { className?: string }) {
           )}
         </div>
       )}
-      <p className="mt-2.5 text-[11px] leading-relaxed text-faint">
-        要弹出电脑上的窗口的几个操作（添加工作区、导入技能包、导入导出备份、导出审计和诊断、在资源管理器里显示）在远端页面里会提示只能在电脑上做。手机上是按电脑的排版整体缩小，可以双指放大。
-      </p>
     </div>
   )
 }

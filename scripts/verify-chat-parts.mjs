@@ -97,7 +97,11 @@ async function main() {
   const toggle = (id) => desk.ev(`(() => { const o = document.querySelector('[data-sub-option="${id}"]'); if (!o) return false; o.click(); return true })()`)
   const listBtn = (label) => desk.ev(`(() => { const b = [...document.querySelectorAll('[data-sub-list] button')].find((x) => x.innerText.trim() === ${J(label)}); return b ? { disabled: b.disabled } : null })()`)
   const inList = (label) => desk.ev(`(() => { const b = [...document.querySelectorAll('[data-sub-list] button')].find((x) => x.innerText.trim() === ${J(label)}); if (!b || b.disabled) return false; b.click(); return true })()`)
-  const pickLead = (id) => desk.ev(`(() => { const s = document.querySelector('select[aria-label="主脑"]'); if (!s) return false; Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value').set.call(s, ${J(id)}); s.dispatchEvent(new Event('change', { bubbles: true })); return true })()`)
+  const pickLead = async (id) => {
+    await desk.ev(`document.querySelector('[data-lead-picker]')?.click()`)
+    await sleep(150)
+    return desk.ev(`document.querySelector('[data-lead-option="${id}"]')?.click()`)
+  }
   const texts = async (x) => ((await x.call('chat_read', { channel: CH, after: 0, limit: 50, mark_read: false })).data.messages ?? []).map((m) => m.text)
   const rightClick = async (name) => {
     const find = `[...document.querySelectorAll('div.cursor-pointer')].find((x) => x.offsetParent !== null && x.innerText.split('\\n').map((t) => t.trim()).includes(${J(name)}))`
@@ -110,6 +114,10 @@ async function main() {
   const menuItems = () => desk.ev(`[...document.querySelectorAll('[role=menuitem]')].map((x) => ({ text: x.innerText.trim(), off: x.getAttribute('aria-disabled') === 'true' }))`)
   const clickMenu = (start) => desk.ev(`(() => { const m = [...document.querySelectorAll('[role=menuitem]')].find((x) => x.innerText.trim().startsWith(${J(start)})); if (!m) return false; m.click(); return true })()`)
   const closeMenu = async () => { await desk.send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 }); await desk.send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 }); await sleep(200) }
+  // the @ menu of the composer on screen: type, read the offered ids, clear again (T-40)
+  const typeMsg = (value) => desk.ev(`(() => { const i = [...document.querySelectorAll('#group-composer')].find((x) => x.offsetParent !== null); if (!i) return false; Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set.call(i, ${JSON.stringify(value)}); i.dispatchEvent(new Event('input', { bubbles: true })); return true })()`)
+  const atIds = () => desk.ev(`[...document.querySelectorAll('[data-mention-menu] [data-mention-option]')].filter((o) => o.offsetParent !== null).map((o) => o.getAttribute('data-mention-option'))`)
+  const atMenu = async (typed = '@') => { await typeMsg(typed); await sleep(300); const ids = await atIds(); await typeMsg(''); await sleep(150); return ids }
   const teams = () => JSON.parse(fs.readFileSync(path.join(data, 'chat', 'teams.json'), 'utf8'))
   const modes = () => { try { return JSON.parse(fs.readFileSync(path.join(data, 'chat', 'modes.json'), 'utf8')) } catch { return {} } }
 
@@ -142,8 +150,12 @@ async function main() {
   const faces = await desk.ev(`(() => { const f = document.querySelector('[data-chat-members]'); return f ? { n: f.children.length, title: f.getAttribute('title') } : null })()`)
   const chip = await desk.ev(`document.querySelector('[data-audience]')?.innerText.trim() ?? null`)
   check('1 UI: the picker says 2/4, the header says only Alice and Bob take part, the member list tags the others 未参与', p1.text.includes('2/4') && page.includes('只有 Alice、Bob 参与') && (page.match(/未参与/g) ?? []).length === 2, [p1, page.slice(0, 600)])
-  check('1 UI: the header shows 2 faces; the line under the composer says 2 个 AI 参与', faces?.n === 2 && faces.title.includes('参与这个会话的 AI') && typeof chip === 'string' && chip.includes('2 个 AI 参与'), [faces, chip])
+  check('1 UI: the header shows 2 faces; the line under the composer says 2 个 AI 参与', faces?.n === 2 && faces.title.includes('参与这个群聊的 AI') && typeof chip === 'string' && chip.includes('2 个 AI 参与'), [faces, chip])
   await shot('parts-picked.png')
+  const at1 = await atMenu()
+  check('1 typing @ in the composer offers 所有人, Alice and Bob only (Carol and Dave are not in this chat)', J(at1) === '["*","a-1","a-2"]', at1)
+  const at1d = await atMenu('@Dav')
+  check('1 typing the start of an outsider\'s name finds nobody in the @ menu', Array.isArray(at1d) && at1d.length === 0, at1d)
 
   // ===== 2. who reaches whom =====
   await drain()
@@ -186,16 +198,18 @@ async function main() {
   check('3 移出讨论: Bob is out, is told, and no longer reads the discussion (his own message aside)', J(i3b.parts) === '["a-1","a-3"]' && (await B.call('whoami')).notices.includes('没有选你') && !(await texts(B)).includes('大家各说一个方案'), i3b)
 
   // ===== 4. the list follows the work mode =====
-  await clickSeg('分工明确')
+  await clickSeg('代理模式')
   await sleep(400)
   await pickLead('a-1')
   await sleep(400)
   const p4 = await picker('data-sub-picker')
-  check('4 switching to 分工明确 with Alice as lead: the sub-agent picker starts from the participants (Carol only, 1/3)', p4 && p4.text.includes('1/3') && (await picker()) === null, p4)
+  check('4 switching to 代理模式 with Alice as lead: the sub-agent picker starts from the participants (Carol only, 1/3)', p4 && p4.text.includes('1/3') && (await picker()) === null, p4)
   await clickSeg('开始')
   await sleep(800)
   const i4 = await info()
   check('4 开始: lead Alice, sub-agent Carol, no participant list', i4.lead === 'a-1' && J(i4.subs) === '["a-3"]' && i4.parts === null, i4)
+  const at4 = await atMenu()
+  check('4 代理模式 with a sub-agent list: typing @ offers 所有人, the lead and the sub-agent only', J(at4) === '["*","a-1","a-3"]', at4)
   await drain()
   await clickSeg('灵感激荡')
   await sleep(800)
@@ -204,6 +218,10 @@ async function main() {
   check('4 back to 灵感激荡: the lead and the sub-agent are the participants; Carol is told who takes part, Bob that he is still out', i4b.lead === null && i4b.subs === null && J([...(i4b.parts ?? [])].sort()) === '["a-1","a-3"]' && nc4.notices.includes('参与讨论的还是用户挑的这几个') && nb4.notices.includes('没有你'), [i4b, nb4.notices, nc4.notices])
 
   // ===== 5. everyone again =====
+  // leave an @ typed in the box: the open menu has to follow the list as it changes
+  await typeMsg('@')
+  await sleep(300)
+  const at5a = await atIds()
   await openPicker()
   await sleep(300)
   await inList('全选')
@@ -212,6 +230,10 @@ async function main() {
   await inList('确定')
   await sleep(800)
   const i5 = await info()
+  const at5b = await atIds()
+  await typeMsg('')
+  await sleep(150)
+  check('5 the open @ menu follows the list at once: Alice and Carol before, all four after ticking everyone', J(at5a) === '["*","a-1","a-3"]' && J(at5b) === '["*","a-1","a-2","a-3","a-4"]', [at5a, at5b])
   const nd5 = await D.call('whoami')
   const rd5 = await texts(D)
   check('5 ticking everyone stores "not picky": no list, the picker says 全部 4', i5.parts === null && teams()[CH] === undefined && (await picker()).text.includes('全部 4'), [i5, teams()])

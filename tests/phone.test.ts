@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import { SECTIONS } from '../src/renderer/src/lib/nav'
-import { DESKTOP_WIDTH, isPhoneScreen, isPhoneSection, noHover, PHONE_MORE, PHONE_SECTIONS, phoneShell, phoneTab, wantsPhoneLayout, viewportContent } from '../src/renderer/src/lib/phone'
+import { DESKTOP_WIDTH, isPhoneScreen, isPhoneSection, isPhoneSingle, noHover, PHONE_MORE, PHONE_SECTIONS, PHONE_SINGLE, phoneShell, phoneTab, wantsPhoneLayout, viewportContent } from '../src/renderer/src/lib/phone'
 
 describe('手机版', () => {
   it('没有鼠标悬停的地方（手机版外壳里）：点一下消息才出按钮；电脑版里不算', () => {
@@ -28,21 +28,36 @@ describe('手机版', () => {
     expect(wantsPhoneLayout({ ...phone, override: 'x' })).toBe(true)
   })
 
-  it('排过的页面：会话、任务、对话、改动、AI 命令、定时任务；「更多」里列的都是真有的页面，不含会话和任务', () => {
-    expect(PHONE_SECTIONS).toEqual(['overview', 'tasks', 'chat', 'changes', 'commands', 'schedules'])
+  it('排过的页面：「更多」里列的全部 13 个页面加上会话和任务都已进手机版，不含独立 group', () => {
+    expect(PHONE_SECTIONS).toEqual(['overview', 'tasks', 'chat', 'changes', 'commands', 'schedules', 'team', 'memory', 'skills', 'playground', 'settings', 'audit', 'canvas', 'files', 'search'])
+    // 左边没有列表的页面整页就是内容；它们也都在排过的名单里
+    // 画布也是一整页：它自己管拖动和缩放
+    expect(PHONE_SINGLE).toEqual(['settings', 'audit', 'canvas'])
+    for (const s of PHONE_SINGLE) expect(PHONE_SECTIONS).toContain(s)
+    expect(isPhoneSingle('settings')).toBe(true)
+    expect(isPhoneSingle('team')).toBe(false)
+    expect(isPhoneSingle('files')).toBe(false)
+    expect(isPhoneSingle('search')).toBe(false)
     for (const s of [...PHONE_SECTIONS, ...PHONE_MORE]) expect(SECTIONS).toContain(s)
+    for (const s of PHONE_MORE) expect(isPhoneSection(s)).toBe(true)
     expect(PHONE_MORE).not.toContain('overview')
     expect(PHONE_MORE).not.toContain('tasks')
     expect(new Set(PHONE_MORE).size).toBe(PHONE_MORE.length)
     expect(isPhoneSection('chat')).toBe(true)
-    expect(isPhoneSection('settings')).toBe(false)
+    expect(isPhoneSection('settings')).toBe(true)
+    expect(isPhoneSection('files')).toBe(true)
+    expect(isPhoneSection('search')).toBe(true)
+    expect(isPhoneSection('group')).toBe(false)
   })
 
   it('画哪个外壳：手机上看排过的页面、活动、更多、右栏那一页是手机版；点进没排过的页面是电脑版；不是手机永远电脑版', () => {
     expect(phoneShell(true, 'overview', 'main')).toBe(true)
     expect(phoneShell(true, 'schedules', 'main')).toBe(true)
-    expect(phoneShell(true, 'settings', 'main')).toBe(false)
-    expect(phoneShell(true, 'settings', 'more')).toBe(true)
+    expect(phoneShell(true, 'settings', 'main')).toBe(true)
+    expect(phoneShell(true, 'files', 'main')).toBe(true)
+    expect(phoneShell(true, 'search', 'main')).toBe(true)
+    expect(phoneShell(true, 'group', 'main')).toBe(false)
+    expect(phoneShell(true, 'group', 'more')).toBe(true)
     expect(phoneShell(true, 'files', 'activity')).toBe(true)
     expect(phoneShell(true, 'overview', 'panel')).toBe(true)
     expect(phoneShell(false, 'overview', 'main')).toBe(false)

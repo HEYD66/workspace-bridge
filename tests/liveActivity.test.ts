@@ -31,20 +31,40 @@ describe('eventText', () => {
 
 describe('audienceOf', () => {
   const all = [A, B, C]
-  it('灵感激荡没挑人：全部；挑过人：那几个；分工明确：只有主脑', () => {
+  it('灵感激荡没挑人：全部；挑过人：那几个；代理模式：只有主脑', () => {
     expect(audienceOf(all, {})).toEqual(all)
     expect(audienceOf(all, { partIds: ['a', 'c'] })).toEqual([A, C])
     expect(audienceOf(all, { leadId: 'b' })).toEqual([B])
   })
-  it('这句话里 @ 了谁再加上谁，@所有人 就是全部；私聊只有那一个', () => {
+  it('这句话里 @ 了谁再加上谁；@所有人 按挑过的人或子代理算（没挑才是全部），私聊只有那一个', () => {
     expect(audienceOf(all, { leadId: 'b' }, msg('user', T0, { mentions: ['c'] }))).toEqual([B, C])
-    expect(audienceOf(all, { partIds: ['a'] }, msg('user', T0, { mentions: ['*'] }))).toEqual(all)
+    expect(audienceOf(all, {}, msg('user', T0, { mentions: ['*'] }))).toEqual(all)
+    expect(audienceOf(all, { partIds: ['a'] }, msg('user', T0, { mentions: ['*'] }))).toEqual([A])
+    expect(audienceOf(all, { partIds: ['a'] }, msg('user', T0, { mentions: ['*', 'c'] }))).toEqual([A, C])
+    expect(audienceOf(all, { leadId: 'b' }, msg('user', T0, { mentions: ['*'] }))).toEqual(all)
+    expect(audienceOf(all, { leadId: 'b', subIds: ['a'] }, msg('user', T0, { mentions: ['*'] }))).toEqual([A, B])
+    expect(audienceOf(all, { leadId: 'b', subIds: [] }, msg('user', T0, { mentions: ['*'] }))).toEqual([B])
+    expect(audienceOf(all, { leadId: 'b', subIds: ['a'] }, msg('user', T0, { mentions: ['*', 'c'] }))).toEqual([A, B, C])
     expect(audienceOf(all, {}, msg('user', T0, { to: 'c' }))).toEqual([C])
   })
 })
 
 describe('liveActivity', () => {
   const base = { members: [A, B], events: [] as ActivityEvent[] }
+
+  it('挑了参与人或选了子代理时发 @所有人：群外在线成员不进状态条，群外离线成员不进离线提示，群内离线成员正常提示离线（T-35）', () => {
+    const D = agent('d', 'Dave')
+    const members = [A, B, C, D]
+    // A 群内在线、D 群内离线；B 群外在线（idle）、C 群外离线
+    const status = { a: st('waiting', { since: T0 - MIN }), b: st('idle') }
+    const askAll = [msg('user', T0, { text: '@所有人 都在吗', mentions: ['*'] })]
+    const v1 = liveActivity({ members, events: [], messages: askAll, status, now: T0 + SEC, partIds: ['a', 'd'] })
+    expect(v1.rows.map((r) => r.agentId)).toEqual(['a'])
+    expect(v1.offline).toEqual(['Dave'])
+    const v2 = liveActivity({ members, events: [], messages: askAll, status, now: T0 + SEC, leadId: 'a', subIds: ['d'] })
+    expect(v2.rows.map((r) => r.agentId)).toEqual(['a'])
+    expect(v2.offline).toEqual(['Dave'])
+  })
 
   it('工作台不给细分状态：什么都不摆', () => {
     expect(liveActivity({ ...base, messages: [msg('user', T0)], status: undefined, now: T0 + SEC })).toEqual({ rows: [], more: 0, offline: [] })

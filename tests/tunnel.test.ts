@@ -342,4 +342,24 @@ describe('TunnelManager', { timeout: 20_000 }, () => {
     const p = findCloudflared()
     if (p) expect(fs.statSync(p).isFile()).toBe(true)
   })
+
+  it.runIf(process.platform === 'win32')('Windows 启动探测按 PATH 顺序找 exe，跳过相对路径、同名目录和 cmd', () => {
+    const old = process.env.PATH
+    const one = path.join(dir, 'first path')
+    const two = path.join(dir, 'second')
+    fs.mkdirSync(one)
+    fs.mkdirSync(two)
+    fs.writeFileSync(path.join(dir, 'cloudflared.cmd'), '')
+    fs.mkdirSync(path.join(dir, 'cloudflared.exe'))
+    for (const folder of [one, two]) fs.writeFileSync(path.join(folder, 'cloudflared.exe'), '')
+    try {
+      process.env.PATH = ['', '.', 'relative-dir', dir, '"' + one + '"', two].join(';')
+      expect(findCloudflared()).toBe(path.join(one, 'cloudflared.exe'))
+      process.env.PATH = [two, one].join(';')
+      expect(findCloudflared()).toBe(path.join(two, 'cloudflared.exe'))
+    } finally {
+      if (old === undefined) delete process.env.PATH
+      else process.env.PATH = old
+    }
+  })
 })

@@ -1,8 +1,10 @@
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import http from 'node:http'
+import zlib from 'node:zlib'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
-import { DEFAULT_REMOTE_PREFS, lanAddresses, readRemotePrefs, RemoteViewServer, writeRemotePrefs } from '../src/core/remoteView'
+import { DEFAULT_REMOTE_PREFS, lanAddresses, pickEncoding, readRemotePrefs, RemoteViewServer, writeRemotePrefs } from '../src/core/remoteView'
 
 let base: string
 let rv: RemoteViewServer
@@ -309,5 +311,106 @@ describe('远端查看：局域网', () => {
     // 默认值不会被调用的人改掉
     readRemotePrefs(path.join(base, 'nope.json')).lan = true
     expect(DEFAULT_REMOTE_PREFS).toEqual({ tunnel: true, lan: false })
+  })
+})
+
+describe('远端查看：界面文件压缩了再发', () => {
+  const big = 'const words = ' + JSON.stringify(Array.from({ length: 4000 }, (_, i) => `界面上的第 ${i} 句话`)) + '\n'
+  /** 不让客户端自己加 accept-encoding、自己解压：要看线上实际发的字节 */
+  const get = (p: string, cookie: string, accept?: string, method = 'GET') =>
+    new Promise<{ status: number; headers: http.IncomingHttpHeaders; body: Buffer }>((resolve, reject) => {
+      const u = new URL(origin + p)
+      const req = http.request({ host: u.hostname, port: u.port, path: u.pathname, method, headers: { cookie, ...(accept !== undefined ? { 'accept-encoding': accept } : {}) } }, (res) => {
+        const chunks: Buffer[] = []
+        res.on('data', (c: Buffer) => chunks.push(c))
+        res.on('end', () => resolve({ status: res.statusCode ?? 0, headers: res.headers, body: Buffer.concat(chunks) }))
+      })
+      req.on('error', reject)
+      req.end()
+    })
+  beforeEach(() => {
+    fs.writeFileSync(path.join(base, 'renderer', 'assets', 'big.js'), big)
+    fs.writeFileSync(path.join(base, 'renderer', 'assets', 'pic.png'), Buffer.alloc(4096, 7))
+  })
+
+  it('收 br 的给 br：小得多，解开和原文件逐字节一样，头上写明压缩方式、长度和 vary', async () => {
+    const cookie = await enter()
+    const r = await get('/assets/big.js', cookie, 'gzip, deflate, br')
+    expect(r.status).toBe(200)
+    expect(r.headers['content-encoding']).toBe('br')
+    expect(r.headers.vary).toBe('accept-encoding')
+    expect(r.headers['content-type']).toBe('text/javascript; charset=utf-8')
+    expect(r.headers['cache-control']).toBe('private, max-age=86400')
+    expect(Number(r.headers['content-length'])).toBe(r.body.length)
+    expect(r.body.length).toBeLessThan(Buffer.byteLength(big) / 3)
+    expect(zlib.brotliDecompressSync(r.body).equals(Buffer.from(big))).toBe(true)
+  })
+
+  it('只收 gzip 的给 gzip；解开也一样', async () => {
+    const cookie = await enter()
+    const r = await get('/assets/big.js', cookie, 'gzip')
+    expect(r.headers['content-encoding']).toBe('gzip')
+    expect(r.body.length).toBeLessThan(Buffer.byteLength(big) / 3)
+    expect(zlib.gunzipSync(r.body).equals(Buffer.from(big))).toBe(true)
+  })
+
+  it('不收压缩的（没带头、identity、q=0）原样发', async () => {
+    const cookie = await enter()
+    for (const accept of [undefined, 'identity', 'br;q=0, gzip;q=0']) {
+      const r = await get('/assets/big.js', cookie, accept)
+      expect(r.status).toBe(200)
+      expect(r.headers['content-encoding']).toBeUndefined()
+      expect(r.headers.vary).toBe('accept-encoding')
+      expect(r.body.equals(Buffer.from(big))).toBe(true)
+    }
+  })
+
+  it('很小的文件和图片不压', async () => {
+    const cookie = await enter()
+    const small = await get('/assets/app.js', cookie, 'br, gzip')
+    expect(small.headers['content-encoding']).toBeUndefined()
+    expect(small.body.toString()).toBe('console.log(1)')
+    const png = await get('/assets/pic.png', cookie, 'br, gzip')
+    expect(png.status).toBe(200)
+    expect(png.headers['content-encoding']).toBeUndefined()
+    expect(png.headers.vary).toBeUndefined()
+    expect(png.body.length).toBe(4096)
+  })
+
+  it('文件变了，下一次拿到的是新内容，不是缓存里压好的旧的', async () => {
+    const cookie = await enter()
+    const before = await get('/assets/big.js', cookie, 'br')
+    expect(zlib.brotliDecompressSync(before.body).equals(Buffer.from(big))).toBe(true)
+    const next = big + '// 新的一版\n'.repeat(50)
+    fs.writeFileSync(path.join(base, 'renderer', 'assets', 'big.js'), next)
+    const after = await get('/assets/big.js', cookie, 'br')
+    expect(zlib.brotliDecompressSync(after.body).toString()).toBe(next)
+    // 再要一次，还是这一版
+    const again = await get('/assets/big.js', cookie, 'br')
+    expect(again.body.equals(after.body)).toBe(true)
+  })
+
+  it('HEAD 只回头不回正文；没 cookie 照旧进不来；越界照旧拿不到', async () => {
+    const cookie = await enter()
+    const head = await get('/assets/big.js', cookie, 'br', 'HEAD')
+    expect(head.status).toBe(200)
+    expect(head.headers['content-encoding']).toBe('br')
+    expect(Number(head.headers['content-length'])).toBeGreaterThan(0)
+    expect(head.body.length).toBe(0)
+    expect((await get('/assets/big.js', '', 'br')).status).toBe(403)
+    const out = await get('/assets/..%2f..%2fsecret.txt', cookie, 'br')
+    expect([403, 404]).toContain(out.status)
+    expect(out.body.toString()).not.toContain('outside')
+  })
+
+  it('pickEncoding：先 br 再 gzip，认 q=0，不认的都当不收', () => {
+    expect(pickEncoding('gzip, deflate, br')).toBe('br')
+    expect(pickEncoding('GZIP')).toBe('gzip')
+    expect(pickEncoding('br;q=0, gzip;q=0.5')).toBe('gzip')
+    expect(pickEncoding('br ; q=0.8')).toBe('br')
+    expect(pickEncoding(['deflate', 'gzip'])).toBe('gzip')
+    expect(pickEncoding('deflate, zstd')).toBeUndefined()
+    expect(pickEncoding('')).toBeUndefined()
+    expect(pickEncoding(undefined)).toBeUndefined()
   })
 })

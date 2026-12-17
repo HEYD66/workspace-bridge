@@ -21,7 +21,7 @@ afterEach(async () => {
   fs.rmSync(base, { recursive: true, force: true, maxRetries: 3 })
 })
 
-const API_KEY = 'sk-test-SECRET-api-key-1234567890'
+const API_KEY = 'fixture_key_test-SECRET-api-key-1234567890'
 
 /** 一台「电脑」：自己的数据目录，带内置 AI 的提供方存储（Key 明文存，好验证它不会被导出） */
 function machine(name: string, opts: { start?: boolean } = {}) {

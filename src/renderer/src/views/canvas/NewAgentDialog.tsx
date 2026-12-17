@@ -43,7 +43,8 @@ export function NewAgentDialog({ state, onClose, onCreated }: NewAgentDialogProp
     setBusy(true)
     setError('')
     try {
-      const agent = created ?? (await window.bridge.createAgent(name.trim(), roleId || undefined, machine))
+      // 外部身份默认项目是大厅（不选项目）；内置 AI 不写，照旧跟工作台当前打开的项目
+      const agent = created ?? (await window.bridge.createAgent(name.trim(), roleId || undefined, machine, builtin ? undefined : { defaultWorkspace: 'none' }))
       setCreated(agent)
       if (builtin && model) await window.bridge.setAgentModel(agent.id, model)
       setDone(true)

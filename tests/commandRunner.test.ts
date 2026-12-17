@@ -25,7 +25,9 @@ import {
   normalizeManagedTerminalCwd,
   parseBashPipelineSnapshot,
   parseManagedPrompt,
+  posixManagedBashProtocol,
   resolveCommandCwd,
+  sameCwd,
   stripAnsi,
   tempScriptCommand,
   windowsManagedBashProtocol,
@@ -39,6 +41,8 @@ type Handler = (args: string, sh: FakeShell) => void
 class FakeShell {
   pid: number
   cwd: string
+  /** PTY 的启动目录（spawn 的 cwd）；Windows 引导会再 cd 到 WSB_START_CWD */
+  spawnCwd: string
   seq = 0
   token = ''
   dataCbs: ((d: string) => void)[] = []
@@ -60,7 +64,9 @@ class FakeShell {
     private readonly echoStyle: 'plain' | 'conpty'
   ) {
     this.pid = pid
-    this.cwd = cwd
+    this.spawnCwd = cwd
+    // 模拟 Windows 引导脚本里的 cd -- "$WSB_START_CWD"
+    this.cwd = env.WSB_START_CWD ?? cwd
     this.env = env
     const blob = Object.values(env).join(' ')
     this.token = /ShunCode;([a-zA-Z0-9_-]+);/.exec(blob)?.[1] ?? ''
@@ -238,6 +244,11 @@ const handlers: Record<string, Handler> = {
     // 脚本桥接的多行正文：原样打出来
     sh.emit(a.replace(/\n/g, '\r\n') + '\r\n')
     sh.finish(0)
+  },
+  // 模拟一直跑着、会被识别成项目检查的 npm test（自动等待用）
+  npm: (_a, sh) => {
+    sh.running = { onInterrupt: () => sh.finish(130) }
+    setTimeout(() => sh.emit('running tests...\r\n'), 20)
   }
 }
 
@@ -590,8 +601,8 @@ describe('命令执行安全限制（纯函数）', () => {
       SystemRoot: 'C:\\Windows',
       USERPROFILE: 'C:\\Users\\u',
       'ProgramFiles(x86)': 'C:\\PF86',
-      OPENAI_API_KEY: 'sk-leak',
-      GITHUB_TOKEN: 'ghp_leak',
+      OPENAI_API_KEY: 'fixture_key_leak',
+      GITHUB_TOKEN: 'github_fixture_leak',
       HTTP_PROXY: 'http://user:pw@proxy',
       WORKSPACE_BRIDGE_TOKEN: 'leak',
       ELECTRON_RUN_AS_NODE: '1',
@@ -891,6 +902,42 @@ describe('list_commands（假 PTY）', () => {
 })
 
 describe('get_command_output 等待（假 PTY）', () => {
+  it('自动等检查命令：中间输出不打断；暂停时提前返回 paused；调用时已暂停就不等', async () => {
+    const { runner } = makeRunner()
+    try {
+      const r = await runner.run('agent-a', ROOT, { command: 'npm test', background: true })
+      // 不传 isPaused：中间输出不算返回条件，等满 checkWaitMs 才超时
+      const t0 = Date.now()
+      const plain = await runner.getOutput('agent-a', r.command_id, { checkWaitMs: 400 })
+      expect(plain.wait_result).toBe('timeout')
+      expect(Date.now() - t0).toBeGreaterThanOrEqual(350)
+      // 等待中途暂停：200ms 一查，提前返回 paused，命令本身没被取消
+      let paused = false
+      setTimeout(() => { paused = true }, 250)
+      const t1 = Date.now()
+      const o = await runner.getOutput('agent-a', r.command_id, { checkWaitMs: 10_000, isPaused: () => paused })
+      expect(o.wait_result).toBe('paused')
+      expect(Date.now() - t1).toBeLessThan(2000)
+      expect(o.status).toBe('running')
+      // 已经暂停：直接返回快照，不进入等待
+      const t2 = Date.now()
+      const snap = await runner.getOutput('agent-a', r.command_id, { checkWaitMs: 10_000, isPaused: () => true })
+      expect(snap.wait_result).toBeUndefined()
+      expect(Date.now() - t2).toBeLessThan(500)
+    } finally { runner.dispose() }
+  })
+  it('wait_exit 跳过中间输出，超时仍能读到正文，完成时返回退出状态', async () => {
+    const { runner } = makeRunner()
+    try {
+      const r = await runner.run('agent-a', ROOT, { command: 'serve', background: true })
+      const o = await runner.getOutput('agent-a', r.command_id, { wait_ms: 450, wait_exit: true })
+      expect(o.wait_result).toBe('timeout')
+      expect(o.output).toContain('listening')
+      const s = await runner.run('agent-a', ROOT, { command: 'slow 80', background: true })
+      const done = await runner.getOutput('agent-a', s.command_id, { wait_ms: 5000, wait_exit: true })
+      expect(done.wait_result).toBe('exited')
+    } finally { runner.dispose() }
+  })
   it('wait_for 匹配上就返回 matched 和 matched_text', async () => {
     const { runner } = makeRunner()
     const r = await runner.run('agent-a', ROOT, { command: 'serve', background: true })
@@ -1113,6 +1160,84 @@ describe('shell / env 纯函数', () => {
     expect(compileWaitPattern('^ready$')!.test('x\nready\ny')).toBe(true)
     expect(() => compileWaitPattern('[')).toThrow(/正则/)
   })
+
+  it('windowsManagedBashProtocol：给了 startCwd 才带 WSB_START_CWD（正斜杠），引导里 cd 失败就退出', () => {
+    const p = windowsManagedBashProtocol('abc123', 'D:\\a b\\c')
+    expect(p.env.WSB_START_CWD).toBe('D:/a b/c')
+    expect(p.args.at(-1)).toContain('cd -- "$WSB_START_CWD" || exit 97')
+    expect(p.args.at(-1)).toContain('unset WSB_START_CWD')
+    expect(windowsManagedBashProtocol('abc123').env).not.toHaveProperty('WSB_START_CWD')
+    // Windows 提示符用 pwd -W 报 C:/... 形式的 cwd（%TEMP% 不会报成 /tmp/...）；POSIX 照旧用 $PWD
+    expect(p.env.WSB_MANAGED_PS1).toContain('pwd -W')
+    const posixPs1 = posixManagedBashProtocol('abc123').env.PS1
+    expect(posixPs1).not.toContain('pwd -W')
+    expect(posixPs1).toContain(`printf '%s' "$PWD" | base64`)
+  })
+
+  it('Windows Git Bash：PTY 在工作区根启动，再由引导 cd 进子目录；POSIX 照旧在子目录启动', async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'wsb-cmd-'))
+    const sub = fs.mkdtempSync(path.join(tmp, 'sub-'))
+    const winShell: ShellSpec = { file: 'bash.exe', args: [], env: {}, kind: 'windows-bash' }
+    const win = makeRunner({ shellSpec: () => winShell })
+    const r = await win.runner.run('agent-a', tmp, { command: 'pwd', cwd: sub })
+    expect(r.status).toBe('completed')
+    expect(win.shells[0].spawnCwd).toBe(tmp)
+    expect(win.shells[0].env.WSB_START_CWD).toBe(sub.replace(/\\/g, '/'))
+    expect(sameCwd(r.cwd, sub)).toBe(true)
+    expect(sameCwd(path.normalize(r.output.trim()), sub)).toBe(true)
+    // 不传 cwd：就在根启动，不需要引导 cd
+    const r2 = await win.runner.run('agent-b', tmp, { command: 'pwd' })
+    expect(r2.status).toBe('completed')
+    expect(win.shells[1].spawnCwd).toBe(tmp)
+    expect(win.shells[1].env).not.toHaveProperty('WSB_START_CWD')
+    win.runner.dispose()
+
+    const posix = makeRunner()
+    await posix.runner.run('agent-a', tmp, { command: 'pwd', cwd: sub })
+    expect(posix.shells[0].spawnCwd).toBe(sub)
+    expect(posix.shells[0].env).not.toHaveProperty('WSB_START_CWD')
+    posix.runner.dispose()
+    fs.rmSync(tmp, { recursive: true, force: true })
+  })
+
+  it('releaseIdleTerminalsIn：只关目标子树里的空闲终端；忙的列进 busy 不杀；同前缀的兄弟目录不误伤', async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'wsb-cmd-'))
+    const target = fs.mkdtempSync(path.join(tmp, 'target-'))
+    const deep = path.join(target, 'deep')
+    fs.mkdirSync(deep)
+    const sibling = `${target}-sib`
+    fs.mkdirSync(sibling)
+    const other = fs.mkdtempSync(path.join(tmp, 'other-'))
+    const { runner, shells, killed } = makeRunner()
+    await runner.run('agent-a', tmp, { command: 'echo 1', cwd: deep })
+    await runner.run('agent-b', tmp, { command: 'echo 2', cwd: other })
+    const bg = await runner.run('agent-c', tmp, { command: 'sleep-forever', cwd: target, background: true })
+    expect(bg.status).toBe('running')
+    await runner.run('agent-d', tmp, { command: 'echo 4', cwd: sibling })
+
+    expect(runner.releaseIdleTerminalsIn('relative/path')).toEqual({ closed: 0, busy: [] })
+    expect(runner.releaseIdleTerminalsIn('')).toEqual({ closed: 0, busy: [] })
+
+    // Windows 不分大小写、正反斜杠都认
+    const query = process.platform === 'win32' ? target.replace(/\\/g, '/').toUpperCase() : target
+    const r = runner.releaseIdleTerminalsIn(query)
+    expect(r.closed).toBe(1)
+    expect(r.busy).toHaveLength(1)
+    expect(r.busy[0]).toMatchObject({ agentId: 'agent-c' })
+    expect(r.busy[0].id).toMatch(/^t\d+$/)
+    // 忙终端带上可跟进的 command_id，和 run_command 返回的一致
+    expect(r.busy[0].commandId).toBe(bg.command_id)
+    expect(sameCwd(r.busy[0].cwd, target)).toBe(true)
+
+    expect(runner.terminalCount('agent-a').total).toBe(0)
+    expect(runner.terminalCount('agent-b')).toEqual({ total: 1, idle: 1 })
+    expect(runner.terminalCount('agent-c')).toEqual({ total: 1, idle: 0 })
+    expect(runner.terminalCount('agent-d')).toEqual({ total: 1, idle: 1 })
+    expect(killed).toEqual([shells[0].pid])
+    expect(shells[2].killed).toBe(false)
+    runner.dispose()
+    fs.rmSync(tmp, { recursive: true, force: true })
+  })
 })
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms))
@@ -1166,6 +1291,37 @@ describe.skipIf(!canRunReal)('CommandRunner（真实 bash）', () => {
       await new Promise((res) => setTimeout(res, 500))
       try {
         fs.rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 })
+      } catch {
+        // 留在临时目录里
+      }
+    }
+  }, 90_000)
+
+  it('持久终端在子目录跑完命令后 cd 出来，子目录能直接删；还停在里面时 releaseIdleTerminalsIn 释放后也能删', async () => {
+    const root3 = fs.mkdtempSync(path.join(os.tmpdir(), 'wsb-lock-'))
+    const sub = path.join(root3, 'locked')
+    fs.mkdirSync(sub)
+    const r3 = new CommandRunner({ loadPty: async () => realPty as never })
+    try {
+      const a = await r3.run('real-lock', root3, { command: 'basename "$PWD"', cwd: 'locked', timeout_ms: 30000 })
+      expect(a.output.replace(/\r/g, '').trim()).toBe('locked')
+      await r3.run('real-lock', root3, { command: 'cd ..', timeout_ms: 30000 })
+      expect(r3.terminalCount('real-lock')).toEqual({ total: 1, idle: 1 })
+      // 终端还活着：启动目录是工作区根，子目录不再被外层进程 / ConPTY 宿主占着
+      fs.rmSync(sub, { recursive: true, maxRetries: 5, retryDelay: 100 })
+      expect(fs.existsSync(sub)).toBe(false)
+
+      fs.mkdirSync(sub)
+      await r3.run('real-lock', root3, { command: 'cd locked', timeout_ms: 30000 })
+      expect(r3.releaseIdleTerminalsIn(sub)).toEqual({ closed: 1, busy: [] })
+      await new Promise((res) => setTimeout(res, 500))
+      fs.rmSync(sub, { recursive: true, maxRetries: 10, retryDelay: 200 })
+      expect(fs.existsSync(sub)).toBe(false)
+    } finally {
+      r3.dispose()
+      await new Promise((res) => setTimeout(res, 500))
+      try {
+        fs.rmSync(root3, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 })
       } catch {
         // 留在临时目录里
       }

@@ -327,9 +327,9 @@ describe('ChatStore 多频道', () => {
 })
 
 describe('工具目录', () => {
-  it('chat 组包含收发、频道和图片工具', () => {
+  it('chat 组包含收发、频道、图片和开群工具', () => {
     expect(TOOL_GROUPS.find((g) => g.id === 'chat')?.label).toBe('群聊')
-    expect(TOOL_CATALOG.filter((t) => t.group === 'chat').map((t) => t.name)).toEqual(['chat_send', 'chat_read', 'chat_wait', 'chat_channels', 'chat_image'])
+    expect(TOOL_CATALOG.filter((t) => t.group === 'chat').map((t) => t.name)).toEqual(['chat_send', 'chat_read', 'chat_wait', 'chat_channels', 'chat_image', 'chat_create', 'chat_members'])
   })
 })
 

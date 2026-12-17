@@ -43,9 +43,11 @@ describe('画布右键菜单', () => {
     for (const f of Object.values(acts)) expect(f).toHaveBeenCalledTimes(1)
   })
 
-  it('空白处：贴便签、开小窗、新建 AI、全部放进屏幕、一键整理；整理过才有撤销', () => {
+  it('空白处：贴便签、开小窗、新建 AI、全部放进屏幕、一键整理；有能撤销的才有撤销，写明撤的是哪一步', () => {
     expect(ids(blankMenu({ canUndo: false }, blankActs))).toEqual(['note', 'widget', 'new-agent', '-', 'fit', 'arrange'])
     expect(ids(blankMenu({ canUndo: true }, blankActs))).toEqual(['note', 'widget', 'new-agent', '-', 'fit', 'arrange', 'undo'])
+    expect(item(blankMenu({ canUndo: true, undoLabel: '挪动 2 张卡片' }, blankActs), 'undo').label).toBe('撤销：挪动 2 张卡片')
+    expect(item(blankMenu({ canUndo: true }, blankActs), 'undo').label).toBe('撤销上一步')
   })
 
   it('框里的空白处：前面是空白处那几项，后面接这个框的几项', () => {

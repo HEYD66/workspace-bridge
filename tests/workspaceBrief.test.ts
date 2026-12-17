@@ -185,6 +185,35 @@ describe('上限和省略', () => {
     expect(text).toContain('（更早的 25 条没列出；看全部：chat_read channel=ws:w_1 before=26）')
   })
 
+  it.each([1200, 3000, 8000])('按最终标题和尾注确定排他游标，预算 %i 字', maxChars => {
+    const channel = 'ws:w_12345678.c_abcdefghij'
+    const messages = Array.from({ length: 50 }, (_, i) => msg(157 + i, '字'.repeat(106), {
+      channel, from: { kind: 'user', id: 'user', name: '你' }
+    }))
+    for (const channelSummary of [undefined, { rev: 2, throughSeq: 156, text: '阶段摘要'.repeat(90) }]) {
+      const { text, json } = buildWorkspaceBrief(input({ messages, channelSummary, unread: 206, lobbyMentions: 0 }), { sections: ['messages'], maxChars })
+      const sec = json.sections.messages!
+      expect(sec.shown).toBeGreaterThan(0)
+      const first = sec.items[0].seq as number
+      if (!channelSummary && maxChars >= 3000) expect(first).toBe(196)
+      expect(sec.more).toBe(`chat_read channel=${channel} before=${first}`)
+      expect(text.endsWith(`看全部：${sec.more}）`)).toBe(true)
+      expect(text.length).toBeLessThanOrEqual(maxChars)
+      expect(text.split('\n\n')[1].length).toBeLessThanOrEqual(1500)
+      expect(json.chars).toBe(text.length)
+    }
+  })
+
+  it('没有容纳任何消息时不捏造 before，跨位数和不连续序号按实际首条定位', () => {
+    const messages = [msg(94, '甲'), msg(97, '乙'), msg(99, '回执', { kind: 'receipt' }), msg(101, '丙')]
+    for (const maxItems of [0, 1, 2]) {
+      const { text, json } = buildWorkspaceBrief(input({ messages }), { sections: ['messages'], limits: { messages: { maxItems } } })
+      const sec = json.sections.messages!
+      expect(sec.more).toBe(maxItems ? 'chat_read channel=ws:w_1 before=' + (maxItems === 1 ? 101 : 97) : 'chat_read')
+      expect(text).toContain(sec.more)
+    }
+  })
+
   it('整份默认不超过 8000 字；max_chars 调小时每节仍留标题并写明省略', () => {
     const big = input({
       pinned: Array.from({ length: 10 }, (_, i) => mem(`r${i}`, `规范${i}`, '规'.repeat(800), { pinned: true })),

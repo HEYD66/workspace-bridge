@@ -20,7 +20,7 @@ const MACHINE = '整台电脑'
 const REMIND = '你现在没有进行中的任务'
 
 async function connect(agent: Agent): Promise<Client> {
-  const c = new Client({ name: 'task-across-test', version: '1.0.0' })
+  const c = new Client({ name: 'tafixture_key_across-test', version: '1.0.0' })
   await c.connect(new StreamableHTTPClientTransport(new URL(url), { requestInit: { headers: { Authorization: `Bearer ${agent.token}` } } }))
   clients.push(c)
   return c

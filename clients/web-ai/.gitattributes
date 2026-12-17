@@ -1,0 +1,2 @@
+# 这个目录里的文件要原样发给别的机器上的 AI：一律用 LF，不跟着 autocrlf 变
+* text=auto eol=lf

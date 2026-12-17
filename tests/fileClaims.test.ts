@@ -203,6 +203,19 @@ describe('自动登记按路径各自过期', () => {
 })
 
 describe('释放与过期', () => {
+  it('删除只清本身份本会话的自动登记，按目录边界匹配，保留显式登记、其他会话和其他人的记录', () => {
+    const s = make()
+    s.claim(A, ['src/**', 'src/a.ts'])
+    s.touch(A, ['src/a.ts', 'src/sub/b.ts', 'src2/keep.ts'])
+    s.touch({ ...A, session: 'another' }, ['src/a.ts'])
+    s.touch(B, ['src/a.ts'])
+    const before = s.summary().claims
+    expect(s.releaseImplicit(A, [])).toBe(0)
+    expect(s.releaseImplicit(A, ['SRC/'])).toBe(2)
+    expect(s.releaseImplicit(A, ['src'])).toBe(0)
+    expect(make().summary().claims).toEqual(before.filter((_, i) => i !== 1 && i !== 2))
+  })
+
   it('租约到期自动清掉，并写回磁盘；重启加载时过期的直接清掉', () => {
     const s = make()
     s.claim(A, ['a.ts'], { ttlMinutes: 5 })
@@ -278,4 +291,18 @@ describe('摘要、通知、未登记改动', () => {
     ])
     expect(text).toBe('【占用提醒】a.ts 已被 Alice 登记（09:05 起，到 09:35）；b.ts 已被 Bob 刚改过（写文件自动登记，T-2，09:05 起，到 09:15），这次写入照常完成；要接着改请先在群里跟对方说一声。')
   })
+})
+
+it('两个写入交叠时双向提示，识别父目录、大小写，结束后释放；关闭模式不记录', () => {
+  const s = make()
+  const a = s.beginWrite('a', ['src/a.ts'])
+  const b = s.beginWrite('b', ['SRC'])
+  expect(s.beginWrite('c',['src2'])()).toBeUndefined()
+  expect(a()).toContain('src/a.ts')
+  expect(b()).toContain('src')
+  expect(s.beginWrite('c',['src'])()).toBeUndefined()
+  s.mode = 'off'
+  const first = s.beginWrite('a',['x'])
+  expect(s.beginWrite('b',['x'])()).toBeUndefined()
+  expect(first()).toBeUndefined()
 })

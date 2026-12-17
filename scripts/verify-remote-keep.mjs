@@ -13,7 +13,8 @@ import { createRequire } from 'node:module'
 
 const OUT = path.resolve(process.argv[2] ?? 'out')
 const NO_TUNNEL = process.argv.includes('--no-tunnel')
-const SHOTS = path.resolve(process.argv.slice(3).find((a) => !a.startsWith('--')) ?? '_smoke_out/arena-sbx')
+// an empty argument counts as not given (a runner that passes "" for no screenshot dir must not litter the repo root)
+const SHOTS = path.resolve(process.argv.slice(3).find((a) => a && !a.startsWith('--')) ?? '_smoke_out/arena-sbx')
 const electronPath = createRequire(import.meta.url)('electron')
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
 const freePort = () => new Promise((resolve, reject) => { const s = net.createServer(); s.once('error', reject); s.listen(0, '127.0.0.1', () => { const p = s.address().port; s.close(() => resolve(p)) }) })
@@ -103,7 +104,9 @@ async function main() {
   check('1 fresh instance: remote view off, 重启后保留 off, nothing saved', off?.state === 'off' && off.keep === false && !fs.existsSync(keptFile), off)
   await openPanel(desk)
   const sw0 = await desk.ev(`(() => { const p = document.querySelector('[data-remote-popover]'); const s = p?.querySelector('[data-remote-keep]'); if (!s) return null; const r = s.getBoundingClientRect(); return { role: s.getAttribute('role'), on: s.getAttribute('aria-checked'), label: s.getAttribute('aria-label'), disabled: s.disabled, w: Math.round(r.width), h: Math.round(r.height), text: p.innerText, opts: p.querySelectorAll('[data-remote-opt]').length } })()`)
-  check('1 the panel has a third capsule switch 「重启后保留」, off, usable, with what it means and the caution about the saved passcode', sw0 && sw0.role === 'switch' && sw0.on === 'false' && sw0.label === '重启后保留' && sw0.disabled === false && sw0.w >= sw0.h * 1.5 && sw0.opts === 2 && sw0.text.includes('重启后保留') && sw0.text.includes('口令会存在这台电脑上') && sw0.text.includes('照旧能用'), sw0)
+  // what the switch means sits behind the ⓘ beside it (T-41); the caution about the saved passcode stays in plain sight
+  const tip0 = await desk.ev(`(async () => { const s = document.querySelector('[data-remote-popover] [data-remote-keep]'); const i = s?.closest('label')?.querySelector('[data-info-tip]'); if (!i) return null; i.click(); await new Promise((r) => setTimeout(r, 300)); const text = document.querySelector('[data-info-tip-panel]')?.innerText ?? ''; i.click(); await new Promise((r) => setTimeout(r, 250)); return { text, on: s.getAttribute('aria-checked'), closed: !document.querySelector('[data-info-tip-panel]'), popover: !!document.querySelector('[data-remote-popover]') } })()`)
+  check('1 the panel has a third capsule switch 「重启后保留」, off, usable, with the caution about the saved passcode in sight and what it means behind the ⓘ beside it (opening that does not flip the switch or close the panel)', sw0 && sw0.role === 'switch' && sw0.on === 'false' && sw0.label === '重启后保留' && sw0.disabled === false && sw0.w >= sw0.h * 1.5 && sw0.opts === 2 && sw0.text.includes('重启后保留') && sw0.text.includes('口令会存在这台电脑上') && !!tip0 && tip0.text.includes('照旧能用') && tip0.on === 'false' && tip0.closed === true && tip0.popover === true, [sw0, tip0])
   // LAN only for the first parts: no outside network involved
   await desk.ev(`window.bridge.remoteViewSetOptions({ lan: true }).then(() => window.bridge.remoteViewSetOptions({ tunnel: false }))`)
   await desk.ev(`document.querySelector('[data-remote-popover] [data-remote-keep]').click()`); await sleep(600)

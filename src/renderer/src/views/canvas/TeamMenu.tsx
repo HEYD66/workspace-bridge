@@ -1,4 +1,4 @@
-// 项目框标题上的菜单：这个项目的 AI 怎么配合（分工明确 / 灵感激荡）、谁当主脑、谁是子代理，
+// 项目框标题上的菜单：这个项目的 AI 怎么配合（代理模式 / 灵感激荡）、谁当主脑、谁是子代理，
 // 以及把现在的分工存成模板、套用模板、删模板。
 import { useMemo, useState } from 'react'
 import type { BridgeState } from '../../../../core/types'
@@ -110,9 +110,9 @@ export function TeamMenu({ state, workspaceId, doc, onClose }: TeamMenuProps) {
           disabled={busy || members.length === 0}
           onClick={() => !leadId && members[0] && applyPlan(planSetLead(team, ids, members[0].id))}
           className={cx('flex-1 cursor-pointer rounded-md border px-2 py-1.5 text-left', leadId ? 'border-accent bg-accent/10' : 'border-line text-muted hover:text-fg')}
-          title="一个主脑拆活、派活、验收，别的 AI 当子代理干活"
+          title="你把事情交给一个主脑：主脑拆活、派活、验收，别的 AI 当子代理干活"
         >
-          分工明确
+          代理模式
         </button>
         <button
           type="button"

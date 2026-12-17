@@ -88,7 +88,7 @@ export function CommandList({
   const colorOf = (c: AiCommandItem) => c.owner_color ?? state.agents.find((a) => a.id === c.owner)?.color ?? '#8b949e'
   return (
     <div className="flex h-full flex-col">
-      <PanelHeader title="AI 命令">
+      <PanelHeader title="AI 命令" info="开了「命令执行」的 AI 用 run_command 跑的命令会出现在这里。运行中的命令会实时刷新，你可以看输出、随时停掉。">
         {data.running > 0 && <Badge color="#58a6ff">{data.running} 条运行中</Badge>}
       </PanelHeader>
       <div className="flex gap-1.5 px-2.5 pb-2">

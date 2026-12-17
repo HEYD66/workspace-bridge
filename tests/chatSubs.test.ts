@@ -1,4 +1,4 @@
-// 分工明确时子代理也由用户选：选中的和主脑是这次分工的人，没选中的不参与
+// 代理模式时子代理也由用户选：选中的和主脑是这次分工的人，没选中的不参与
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
@@ -129,6 +129,27 @@ describe('ChatStore：选子代理', () => {
     expect(sees(s, 'a_alice')).toHaveLength(2)
   })
 
+  it('用户：@所有人 再另外点名名单外的成员，那个成员也收到（别的名单外成员照样收不到）；主脑这么写还是加不进来', () => {
+    const s = store()
+    s.setLead(WS, 'a_alice')
+    s.setSubs(WS, ['a_bob'])
+    const m = s.send(USER, { text: '@所有人 @Dave 都看一下' }, WS)
+    expect(m.mentions).toEqual(['*', 'a_dave'])
+    expect(m.audience).toEqual(['a_alice', 'a_bob', 'a_dave'])
+    expect(sees(s, 'a_dave')).toEqual(['@所有人 @Dave 都看一下'])
+    expect(s.unread('a_dave', WS).unread).toBe(1)
+    expect(sees(s, 'a_bob')).toEqual(['@所有人 @Dave 都看一下'])
+    expect(sees(s, 'a_carol')).toEqual([])
+    expect(s.unread('a_carol', WS).unread).toBe(0)
+    // 点名里有名单内的人不重复记
+    expect(s.send(USER, { text: '@所有人 @Bob 尤其是你' }, WS).audience).toEqual(['a_alice', 'a_bob'])
+    // 主脑：名单外的点名先去掉了，@所有人 还是只到主脑和子代理
+    const lead = s.send(ALICE, { text: '@所有人 @Dave 三点前交' }, WS)
+    expect(lead.mentions).toEqual(['*'])
+    expect(lead.audience).toEqual(['a_alice', 'a_bob'])
+    expect(sees(s, 'a_dave')).toEqual(['@所有人 @Dave 都看一下'])
+  })
+
   it('没选过子代理时 @所有人 还是频道里所有人（不记 audience），和以前一样', () => {
     const s = store()
     s.setLead(WS, 'a_alice')
@@ -147,7 +168,7 @@ describe('ChatStore：选子代理', () => {
     expect(await dave).toEqual([])
   })
 
-  it('大厅是分工明确时的私聊：没选中的只能找用户；主脑不能私聊名单外的；子代理只能找主脑或用户', () => {
+  it('大厅是代理模式时的私聊：没选中的只能找用户；主脑不能私聊名单外的；子代理只能找主脑或用户', () => {
     const s = store()
     s.setLead('general', 'a_alice')
     s.setSubs('general', ['a_bob'])
@@ -160,7 +181,7 @@ describe('ChatStore：选子代理', () => {
     expect(codeOf(() => s.send(USER, { text: '在吗', to: 'Carol' }))).toBe('OK')
   })
 
-  it('换主脑：新主脑出名单，原主脑留在分工里；改回灵感激荡，主脑和子代理接着是参与讨论的人；再改成分工明确还是这几个', () => {
+  it('换主脑：新主脑出名单，原主脑留在分工里；改回灵感激荡，主脑和子代理接着是参与讨论的人；再改成代理模式还是这几个', () => {
     const s = store()
     s.setLead(WS, 'a_alice')
     s.setSubs(WS, ['a_bob'])
@@ -367,6 +388,39 @@ describe('经过 Bridge 和 MCP：选子代理', () => {
     expect((await call(cc.c, 'whoami')).notices).toBe('')
   })
 
+  it('用户 @所有人 再点名名单外的成员：只多送这一条，之前和之后的群消息它读不到，也没进这次分工；进不了这个项目的 AI 点了名也收不到（T-35）', async () => {
+    // Erin 进不了这个项目
+    const erin = bridge.createAgent('Erin')
+    const ec = await connect(erin.token)
+    await bridge.setWorkspaceMembers(ws.slice(3), [a.agent.id, b.agent.id, cc.agent.id, d.agent.id])
+    bridge.setChatLead(ws, a.agent.id, [b.agent.id])
+    await drain()
+    await call(ec, 'whoami')
+    bridge.sendChat({ channel: ws, text: '@所有人 第一条：开工' })
+    bridge.sendChat({ channel: ws, text: '@所有人 @Dave @Erin 第二条：都看一下' })
+    bridge.sendChat({ channel: ws, text: '@所有人 第三条：收工' })
+    const texts = (r: Result): string[] => r.data.messages.map((m: { text: string }) => m.text)
+    // Dave（名单外、点了名）：通知和能读到的都只有点它名的那一条
+    const nd = (await call(d.c, 'whoami')).notices
+    expect(nd).toContain('第二条')
+    expect(nd).not.toContain('第一条')
+    expect(nd).not.toContain('第三条')
+    expect(texts(await call(d.c, 'chat_read', { channel: ws }))).toEqual(['@所有人 @Dave @Erin 第二条：都看一下'])
+    // 它没因此进这次分工
+    expect(info().subIds).toEqual([b.agent.id])
+    expect(channelOf(await call(d.c, 'chat_channels'))).toMatchObject({ your_role: 'none', subs: ['Bob'], unread: 0 })
+    // Carol（名单外、没点名）：没有通知，什么都读不到
+    expect((await call(cc.c, 'whoami')).notices).toBe('')
+    expect(texts(await call(cc.c, 'chat_read', { channel: ws }))).toEqual([])
+    // Erin（进不了这个项目、点了名）：没有通知，频道也读不了
+    expect((await call(ec, 'whoami')).notices).toBe('')
+    const re = await call(ec, 'chat_read', { channel: ws })
+    expect(re.isError).toBe(true)
+    expect(JSON.stringify(re.data)).toContain('CHANNEL_FORBIDDEN')
+    // 子代理三条都收到
+    expect(texts(await call(b.c, 'chat_read', { channel: ws }))).toHaveLength(3)
+  })
+
   it('派活：主脑不能把任务派给名单外的成员，派给子代理可以；用户把它加进来以后就可以', async () => {
     bridge.setChatLead(ws, a.agent.id, [b.agent.id])
     const denied = await call(a.c, 'task_create', { title: '测登录页', assigneeId: 'Dave' })
@@ -430,9 +484,9 @@ describe('界面：子代理', () => {
 
   it('modeLine：频道列表里的小字；挑过子代理的带个数', () => {
     expect(modeLine(state(), WS)).toBeUndefined()
-    expect(modeLine(state('a_alice'), WS)).toBe('分工明确 · 主脑 Alice')
-    expect(modeLine(state('a_alice', ['a_bob']), WS)).toBe('分工明确 · 主脑 Alice · 子代理 1 个')
-    expect(modeLine(state('a_alice', []), WS)).toBe('分工明确 · 主脑 Alice · 子代理 0 个')
+    expect(modeLine(state('a_alice'), WS)).toBe('代理模式 · 主脑 Alice')
+    expect(modeLine(state('a_alice', ['a_bob']), WS)).toBe('代理模式 · 主脑 Alice · 子代理 1 个')
+    expect(modeLine(state('a_alice', []), WS)).toBe('代理模式 · 主脑 Alice · 子代理 0 个')
   })
 
   it('audienceLabel：没选中的成员发的（audience 是空的）显示「只发给你」；人多的不一个个列', () => {

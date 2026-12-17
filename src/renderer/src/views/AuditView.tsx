@@ -124,7 +124,7 @@ export function AuditView({ state }: { state: BridgeState }) {
       <div className="flex flex-wrap items-center gap-2 border-b border-line px-4 py-2.5">
         <ScrollText size={15} className="text-muted" />
         <span className="text-[13px] font-medium text-fg">审计日志</span>
-        <div className="ml-2 flex overflow-hidden rounded border border-line">
+        <div data-audit-range className="ml-2 flex overflow-hidden rounded border border-line">
           {RANGES.map((r) => (
             <button
               key={r.value}
@@ -182,22 +182,26 @@ export function AuditView({ state }: { state: BridgeState }) {
             调用 <b className="text-fg">{stats.total}</b> 次 · 出错 <b className={stats.errors ? 'text-bad' : 'text-fg'}>{stats.errors}</b>
             {stats.total ? `（${((stats.errors / stats.total) * 100).toFixed(1)}%）` : ''}
           </span>
-          <span className="flex flex-wrap gap-2">
-            常用：
-            {stats.byTool.slice(0, 5).map((t) => (
-              <button key={t.tool} className="cursor-pointer hover:text-fg" onClick={() => setTool(t.tool)}>
-                {t.tool} <span className="text-faint">{t.calls}</span>
-                {t.errors ? <span className="text-bad"> / {t.errors}</span> : null}
-              </button>
-            ))}
-          </span>
-          <span className="flex flex-wrap gap-2">
-            {stats.byAgent.slice(0, 6).map((a) => (
-              <span key={a.agentId}>
-                {a.agentName} <span className="text-faint">{a.calls}</span>
-              </span>
-            ))}
-          </span>
+          {stats.total > 0 && (
+            <details className="min-w-0 flex-1 basis-40">
+              <summary className="cursor-pointer hover:text-fg">常用工具与 AI</summary>
+              <div data-audit-chips className="mt-2 flex flex-wrap gap-2">
+                {stats.byTool.slice(0, 5).map((t) => (
+                  <button key={t.tool} className="cursor-pointer hover:text-fg" onClick={() => setTool(t.tool)}>
+                    {t.tool} <span className="text-faint">{t.calls}</span>
+                    {t.errors ? <span className="text-bad"> / {t.errors}</span> : null}
+                  </button>
+                ))}
+              </div>
+              <div className="mt-2 flex flex-wrap gap-2">
+                {stats.byAgent.slice(0, 6).map((a) => (
+                  <span key={a.agentId} className="max-w-full truncate" title={a.agentName}>
+                    {a.agentName} <span className="text-faint">{a.calls}</span>
+                  </span>
+                ))}
+              </div>
+            </details>
+          )}
         </div>
       )}
       {error && <div className="px-4 py-2 text-xs text-bad">{error}</div>}

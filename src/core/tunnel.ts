@@ -206,26 +206,26 @@ function windowsCandidates(): string[] {
   return list
 }
 
-/** 依次查：PATH（where / which）、Windows 常见安装位置（Program Files、Program Files (x86)、%LOCALAPPDATA%、winget 包目录） */
+/** 首屏读取隧道状态时也会走这里。Windows 只按 PATH 顺序查绝对路径下的 .exe，不启动 where.exe。 */
 export function findCloudflared(): string | undefined {
-  const win = process.platform === 'win32'
-  // where 用绝对路径、$PATH: 前缀：不在当前目录里找，防止被同名文件劫持
-  const r = win
-    ? spawnSync(path.join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', 'where.exe'), ['$PATH:cloudflared'], {
-        encoding: 'utf8',
-        windowsHide: true,
-        timeout: 3000
-      })
-    : spawnSync('which', ['cloudflared'], { encoding: 'utf8', timeout: 3000 })
+  if (process.platform === 'win32') {
+    // 忽略空项、相对目录和盘符相对路径；不能在启动目录碰巧找到同名可执行文件。
+    for (const raw of (process.env.PATH ?? process.env.Path ?? '').split(';')) {
+      const dir = raw.trim().replace(/^"([^"]+)"$/, '$1')
+      if (!/^[a-z]:[\\/]/i.test(dir)) continue
+      const exe = path.join(dir, 'cloudflared.exe')
+      if (isFile(exe)) return exe
+    }
+    return windowsCandidates().find(isFile)
+  }
+  const r = spawnSync('which', ['cloudflared'], { encoding: 'utf8', timeout: 3000 })
   if (r.status === 0 && r.stdout) {
     for (const line of r.stdout.split(/\r?\n/)) {
       const p = line.trim()
-      // Windows 上只要 .exe：npm 装的 cloudflared.cmd 之类的包装脚本不能不经 shell 直接 spawn
-      if (p && (!win || /\.exe$/i.test(p)) && isFile(p)) return p
+      if (p && isFile(p)) return p
     }
   }
-  const fallback = win ? windowsCandidates() : ['/opt/homebrew/bin/cloudflared', '/usr/local/bin/cloudflared', '/usr/bin/cloudflared']
-  return fallback.find(isFile)
+  return ['/opt/homebrew/bin/cloudflared', '/usr/local/bin/cloudflared', '/usr/bin/cloudflared'].find(isFile)
 }
 
 /** cloudflared 默认会读的配置文件（只在建不了临时配置时用来提示） */

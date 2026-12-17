@@ -63,13 +63,23 @@ export interface LiveView {
 }
 
 /**
- * 你说的话会送到谁那里：「分工明确」只有主脑；「灵感激荡」挑过人就是那几个，没挑就是全部；
- * 这句话里 @ 了谁（或 @所有人）再加上；私聊只有那一个
+ * 你说的话会送到谁那里：「代理模式」不 @ 只到主脑，@所有人 到主脑和子代理（没挑子代理就是全员）；
+ * 「灵感激荡」挑过人只到那几个（@所有人 也只到挑的人），没挑就是全员；
+ * 这句话里单独 @ 的群外 AI 照旧算进去；私聊只有那一个
  */
-export function audienceOf(members: Agent[], opts: { leadId?: string; partIds?: string[] }, ask?: GroupMessage): Agent[] {
+export function audienceOf(members: Agent[], opts: { leadId?: string; subIds?: string[]; partIds?: string[] }, ask?: GroupMessage): Agent[] {
   if (ask?.to) return members.filter((a) => a.id === ask.to)
   const mentions = ask?.mentions ?? []
-  if (mentions.includes('*')) return members
+  if (mentions.includes('*')) {
+    const team = opts.leadId
+      ? opts.subIds
+        ? new Set([opts.leadId, ...opts.subIds])
+        : undefined
+      : opts.partIds
+        ? new Set(opts.partIds)
+        : undefined
+    return team ? members.filter((a) => team.has(a.id) || mentions.includes(a.id)) : members
+  }
   const base = opts.leadId ? new Set([opts.leadId]) : opts.partIds ? new Set(opts.partIds) : undefined
   return members.filter((a) => !base || base.has(a.id) || mentions.includes(a.id))
 }
@@ -87,8 +97,10 @@ export function liveActivity(opts: {
   status: Record<string, MemberStatus> | undefined
   events: ActivityEvent[]
   now: number
-  /** 「分工明确」的主脑 */
+  /** 「代理模式」的主脑 */
   leadId?: string
+  /** 「代理模式」选过的子代理（没选是 undefined，选空数组是主脑单干） */
+  subIds?: string[]
   /** 「灵感激荡」挑过的参与者 */
   partIds?: string[]
 }): LiveView {

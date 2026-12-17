@@ -1,16 +1,12 @@
 import { Archive, ArchiveRestore, Brain, Globe, History, ListTodo, Lock, Pin, Plus, Search, Trash2 } from 'lucide-react'
 import { useEffect, useMemo, useState } from 'react'
-import { GLOBAL_MEMORY_PREFIX, type BridgeState, type MemoryItem } from '../../../shared/api'
+import type { BridgeState, MemoryItem } from '../../../shared/api'
 import { useContextMenu } from '../components/ContextMenu'
-import { Avatar, Badge, Button, ConfirmButton, cx, EmptyState, Field, IconButton, Input, PanelHeader, Segmented, Switch, TextArea } from '../components/ui'
+import { Avatar, Badge, Button, ConfirmButton, cx, EmptyState, Field, IconButton, InfoTip, Input, PanelHeader, Segmented, Switch, TextArea } from '../components/ui'
 import { WorkspaceTag } from '../components/WorkspaceSwitcher'
 import { errText, timeAgo } from '../lib/format'
+import { inMemoryTab, isGlobalMemory as isGlobal, privateMemoryCaption, type MemoryTab } from '../lib/memoryListScope'
 import { memoryMenu } from '../lib/menus'
-
-type Scope = 'all' | 'global' | 'shared' | 'private' | 'archived'
-
-/** 全局记忆库里的（不属于任何项目）：shared 是所有项目的 AI 都能看的，private 是跟着某个 AI 跨项目的个人笔记 */
-const isGlobal = (m: { id: string }): boolean => m.id.startsWith(GLOBAL_MEMORY_PREFIX)
 
 /** 多少天没人用也没人改会自动归档（和 src/core/memory.ts 的 MEMORY_ARCHIVE_DAYS 是同一个数） */
 const ARCHIVE_DAYS = 60
@@ -27,7 +23,7 @@ export function MemoryList({
   onSelect: (id: string) => void
 }) {
   const [q, setQ] = useState('')
-  const [scope, setScope] = useState<Scope>('all')
+  const [scope, setScope] = useState<MemoryTab>('all')
   const [error, setError] = useState('')
   const ctx = useContextMenu()
 
@@ -53,9 +49,7 @@ export function MemoryList({
   const list = useMemo(() => {
     const needle = q.trim().toLowerCase()
     return memories
-      // 归档的只在「归档」那一栏里；别的栏都不显示它们
-      .filter((m) => (scope === 'archived' ? Boolean(m.archivedAt) : !m.archivedAt))
-      .filter((m) => scope === 'all' || scope === 'archived' || (scope === 'global' ? isGlobal(m) : !isGlobal(m) && m.scope === scope))
+      .filter((m) => inMemoryTab(m, scope))
       .filter((m) => !needle || `${m.title} ${m.content} ${m.tags.join(' ')}`.toLowerCase().includes(needle))
       .sort((a, b) => Number(b.pinned) - Number(a.pinned) || b.updatedAt - a.updatedAt)
   }, [memories, q, scope])
@@ -63,7 +57,7 @@ export function MemoryList({
 
   return (
     <div className="flex h-full flex-col">
-      <PanelHeader title="记忆">
+      <PanelHeader title="记忆" info={`AI 用 memory_save 记下项目约定和进度，新对话能接着用。${ARCHIVE_DAYS} 天没人用也没人改的记忆会自动归档，不再主动发给 AI；再被 AI 读到或改到会自己回来。`}>
         <WorkspaceTag state={state} />
         <IconButton title="新建共享记忆" onClick={() => onSelect('new')}>
           <Plus size={14} />
@@ -75,6 +69,8 @@ export function MemoryList({
           <Input placeholder="搜索标题、内容、标签" value={q} onChange={(e) => setQ(e.target.value)} className="pl-8" />
         </div>
         <Segmented
+          data-memory-tabs
+          scroll
           value={scope}
           onChange={setScope}
           options={[
@@ -97,6 +93,7 @@ export function MemoryList({
         )}
         {list.map((m) => {
           const owner = m.ownerId ? state.agents.find((a) => a.id === m.ownerId) : undefined
+          const caption = privateMemoryCaption(m, owner?.name)
           return (
             <div
               key={m.id}
@@ -116,8 +113,10 @@ export function MemoryList({
               <div className="mt-0.5 line-clamp-2 text-xs text-muted">{m.content}</div>
               <div className="mt-1 flex items-center gap-1.5 text-[11px] text-faint">
                 {owner && <Avatar name={owner.name} color={owner.color} size={12} />}
-                <span>{m.updatedByName}</span>
-                <span>· {timeAgo(m.updatedAt)}</span>
+                <span className="min-w-0 truncate" title={caption ? `${caption}；最后修改：${m.updatedByName}` : m.updatedByName}>
+                  {caption ?? m.updatedByName}
+                </span>
+                <span className="shrink-0">· {timeAgo(m.updatedAt)}</span>
                 {m.useCount ? <span title={m.lastUsedAt ? `AI 最近一次用到：${timeAgo(m.lastUsedAt)}` : undefined}>· 用过 {m.useCount} 次</span> : null}
               </div>
             </div>
@@ -146,6 +145,16 @@ export function MemoryEditor({ state, memory, onSaved, onDeleted }: { state: Bri
   }, [memory?.id, memory?.updatedAt]) // eslint-disable-line react-hooks/exhaustive-deps
 
   const owner = memory?.ownerId ? state.agents.find((a) => a.id === memory.ownerId) : undefined
+  // 头上那个范围标：AI 名字很长时整句可能比屏幕还宽，截断加省略号，整句放在鼠标提示里
+  const scopeText = !memory
+    ? ''
+    : isGlobal(memory)
+      ? memory.scope === 'shared'
+        ? '全局 · 所有项目的 AI 可见'
+        : `个人 · 仅 ${owner?.name ?? '已吊销的 AI'} 可见，跨项目`
+      : memory.scope === 'shared'
+        ? '共享 · 这个项目的 AI 可见'
+        : `私有 · 仅 ${owner?.name ?? '已吊销的 AI'} 可见`
   const dirty = !memory || title !== memory.title || content !== memory.content || tags !== memory.tags.join(', ') || pinned !== memory.pinned
 
   async function save() {
@@ -167,17 +176,13 @@ export function MemoryEditor({ state, memory, onSaved, onDeleted }: { state: Bri
 
   return (
     <div className="mx-auto max-w-3xl space-y-5 p-6">
-      <div className="flex items-center gap-2">
+      <div data-memory-head className="flex flex-wrap items-center gap-2">
         {memory ? (
           <>
-            <Badge color={memory.scope === 'shared' ? '#58a6ff' : '#a371f7'}>
-              {isGlobal(memory)
-                ? memory.scope === 'shared'
-                  ? '全局 · 所有项目的 AI 可见'
-                  : `个人 · 仅 ${owner?.name ?? '已吊销的 AI'} 可见，跨项目`
-                : memory.scope === 'shared'
-                  ? '共享 · 这个项目的 AI 可见'
-                  : `私有 · 仅 ${owner?.name ?? '已吊销的 AI'} 可见`}
+            <Badge color={memory.scope === 'shared' ? '#58a6ff' : '#a371f7'} className="max-w-full min-w-0">
+              <span data-memory-scope className="truncate" title={scopeText}>
+                {scopeText}
+              </span>
             </Badge>
             {memory.taskRef && (
               <span className="inline-flex items-center gap-1 text-xs text-muted" title="挂在这条任务上：谁认领这条任务都会自动收到它">
@@ -226,20 +231,23 @@ export function MemoryEditor({ state, memory, onSaved, onDeleted }: { state: Bri
       <Field label="内容" hint={`${content.length} / 8000 字`}>
         <TextArea rows={14} value={content} onChange={(e) => setContent(e.target.value)} className="font-mono text-[12.5px]" />
       </Field>
-      <Field label="标签" hint="逗号或空格分隔">
+      <Field label="标签" info="多个标签用逗号或空格分隔。">
         <Input value={tags} onChange={(e) => setTags(e.target.value)} placeholder="约定, 进度" />
       </Field>
       <label className="flex cursor-pointer items-start gap-2.5 rounded-md border border-line-soft bg-panel p-3">
         <input type="checkbox" checked={pinned} onChange={(e) => setPinned(e.target.checked)} className="mt-0.5 accent-[#58a6ff]" />
         <span>
-          <span className="block text-[13px] text-fg">置顶</span>
-          <span className="block text-xs leading-relaxed text-muted">
-            {(memory ? isGlobal(memory) && memory.scope === 'shared' : global)
-              ? '全局记忆不用置顶：每个 AI 连接时都会收到（合计约 1500 字以内，新的在前）'
-              : memory?.scope === 'private'
-                ? '这个 AI 连接时会自动收到这条笔记'
-                : 'AI 连接时会随说明一起收到。共享记忆的置顶只有你能设，防止某个 AI 往所有 AI 的提示里塞内容'}
+          <span className="block text-[13px] text-fg">
+            置顶
+            <InfoTip className="ml-1">
+              {(memory ? isGlobal(memory) && memory.scope === 'shared' : global)
+                ? '全局记忆每个 AI 连接时都会收到（合计约 1500 字以内，新的在前），所以不用置顶。'
+                : memory?.scope === 'private'
+                  ? '置顶后这个 AI 连接时会自动收到这条笔记。'
+                  : '置顶后 AI 连接时会随说明一起收到。共享记忆的置顶只有你能设，防止某个 AI 往所有 AI 的提示里塞内容。'}
+            </InfoTip>
           </span>
+          {(memory ? isGlobal(memory) && memory.scope === 'shared' : global) && <span className="block text-xs leading-relaxed text-muted">全局记忆不用置顶</span>}
         </span>
       </label>
       {error && <div className="text-xs text-bad">{error}</div>}

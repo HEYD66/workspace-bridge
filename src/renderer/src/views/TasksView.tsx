@@ -49,7 +49,7 @@ function TaskThreadSection({ state, task, workspaceId }: { state: BridgeState; t
   const info = channel ? state.chat?.taskThreads?.find((c) => c.id === channel) : undefined
   const names = (info?.task?.memberIds ?? []).map((id) => agentOf(state, id)?.name).filter((n): n is string => !!n)
   return (
-    <div data-task-thread={task.ref}>
+    <div data-tafixture_key_thread={task.ref}>
       <div className="mb-2 flex items-baseline gap-2">
         <span className="shrink-0 text-xs font-medium text-muted">任务的线</span>
         <span className="min-w-0 truncate text-[11px] text-faint">
@@ -134,7 +134,7 @@ export function TaskList({ state, tasks, selected, onSelect, workspaceId, scope,
 
   return (
     <div className="flex h-full flex-col">
-      <PanelHeader title="任务">
+      <PanelHeader title="任务" info="你可以在这里派活，AI 也能用 task_create 互相派活。你派的任务 AI 做完直接算完成，不用你点通过。">
         {workspaceId ? <Badge>整台电脑</Badge> : <WorkspaceTag state={state} />}
         <IconButton title={workspaceId ? '在「整台电脑」的任务板上新建任务' : '新建任务'} onClick={() => setCreating(!creating)}>
           <Plus size={14} />

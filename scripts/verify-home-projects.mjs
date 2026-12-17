@@ -80,6 +80,13 @@ async function main() {
   console.log(`alpha ${ALPHA} beta ${BETA} active ${st0.active}\n`)
   const active = () => desk.ev(`window.bridge.getState().then((s) => s.activeWorkspaceId)`)
   const side = () => desk.ev(`document.querySelector('aside')?.innerText ?? ''`)
+  const project = (id) => desk.ev(`document.querySelector('[data-projects-panel="projects"] [data-project-row="${id}"]')?.innerText ?? ''`)
+  const recentItems = () => desk.ev(`(() => {
+    const recent = document.querySelector('[data-projects-panel="projects"] [data-projects-recent]')
+    if (!recent) return ''
+    if (!recent.open) recent.querySelector('[data-projects-recent-toggle]')?.click()
+    return recent.open ? recent.querySelector('[data-projects-recent-items]')?.innerText ?? '' : ''
+  })()`)
   const mainText = () => desk.ev(`document.querySelector('main')?.innerText ?? ''`)
   // click the first visible row in a side panel that contains the label (other panels stay mounted but hidden, so skip those)
   const clickSide = (label, nth = 0) => desk.ev(`(() => { const rows = [...document.querySelectorAll('aside div.cursor-pointer')].filter((x) => x.offsetParent !== null && x.innerText.includes(${JSON.stringify(label)})); const r = rows[${nth}]; if (!r) return false; r.click(); return true })()`)
@@ -96,19 +103,28 @@ async function main() {
 
   // ===== 1. home sidebar =====
   await desk.ev(`(localStorage.setItem('wb.nav.section', 'overview'), localStorage.removeItem('wb.projects.expanded'), location.reload(), 1)`)
-  let s = ''
-  for (let i = 0; i < 60; i++) { await sleep(500); s = await side().catch(() => ''); if (typeof s === 'string' && s.includes('alpha-proj') && s.includes('最近')) break }
+  for (let i = 0; i < 60; i++) {
+    await sleep(500)
+    if ((await project(ALPHA).catch(() => '')) && (await project(BETA).catch(() => ''))) break
+  }
+  let recent = ''
+  for (let i = 0; i < 30; i++) {
+    recent = await recentItems()
+    if (recent.includes('做登录页') && recent.includes('整理文档') && /群聊\s*alpha-proj/.test(recent)) break
+    await sleep(150)
+  }
+  const s = await side()
   check('1 home sidebar lists 新会话 / 新任务 / 大厅 / 概览, every project (both folders and 整台电脑) and 最近', ['新会话', '新任务', '大厅', '概览', '项目', 'alpha-proj', 'beta-proj', '整台电脑', '最近'].every((x) => s.includes(x)), s)
   check('1 the active workspace is marked 当前 on beta only', /beta-proj\s*当前/.test(s) && !/alpha-proj\s*当前/.test(s), s)
-  check('1 最近 lists the tasks and the alpha chat across projects, with project names', s.includes('做登录页') && s.includes('整理文档') && /群聊\s*alpha-proj/.test(s.slice(s.indexOf('最近'))), s.slice(s.indexOf('最近')))
+  check('1 最近 lists the tasks and the alpha chat across projects, with project names', recent.includes('做登录页') && recent.includes('整理文档') && /群聊\s*alpha-proj/.test(recent), recent)
+  await desk.ev(`document.querySelector('[data-projects-recent][open] [data-projects-recent-toggle]')?.click()`)
   const m0 = await mainText()
   check('1 with nothing selected the main area is the 新会话 page for the active workspace', typeof m0 === 'string' && m0.includes('想让 AI 们在') && m0.includes('beta-proj') && !m0.includes('登录模块写好了'), String(m0).slice(0, 300))
 
   // ===== 2. expand a project, open its chat: sidebar stays, change card shows =====
   await clickSide('alpha-proj')
   await sleep(400)
-  s = await side()
-  const proj = s.slice(s.indexOf('alpha-proj'), s.indexOf('beta-proj'))
+  const proj = await project(ALPHA)
   check('2 clicking the project row expands it: its 群聊 and its open task under it; remembered in localStorage', proj.includes('群聊') && proj.includes('做登录页') && !proj.includes('整理文档') && String(await desk.ev(`localStorage.getItem('wb.projects.expanded')`)).includes(ALPHA), proj)
   await clickSide('群聊')
   let m = ''
@@ -133,8 +149,8 @@ async function main() {
   const tl = await A.call('task_list', { workspace: 'alpha-proj' })
   const tb = await A.call('task_list', { workspace: 'beta-proj' })
   check('3 the + on the project row creates the task in alpha (not in the active workspace beta)', typed === true && tl.raw.includes('从首页建的任务') && !tb.raw.includes('从首页建的任务'), [typed, tl.raw.slice(0, 300)])
-  m = await mainText(); s = await side()
-  check('3 the new task opens in the main area and appears under the project', (await titleOf()).includes('从首页建的任务') && s.slice(s.indexOf('alpha-proj'), s.indexOf('beta-proj')).includes('从首页建的任务'), m.slice(0, 200))
+  m = await mainText()
+  check('3 the new task opens in the main area and appears under the project', (await titleOf()).includes('从首页建的任务') && (await project(ALPHA)).includes('从首页建的任务'), m.slice(0, 200))
   await shot('home-task.png')
 
   // ===== 4. undo from the card =====

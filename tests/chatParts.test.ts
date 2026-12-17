@@ -72,7 +72,7 @@ describe('ChatStore：灵感激荡挑参与的 AI', () => {
     expect(s.participants('general')).toBeUndefined()
   })
 
-  it('分工明确的频道不能挑参与的 AI（那边选子代理）', () => {
+  it('代理模式的频道不能挑参与的 AI（那边选子代理）', () => {
     const s = store()
     s.setLead(WS, 'a_alice')
     expect(codeOf(() => s.setParticipants(WS, ['a_bob']))).toBe('INVALID_ARGS')
@@ -154,7 +154,7 @@ describe('ChatStore：灵感激荡挑参与的 AI', () => {
     expect(sees(s, 'a_bob', 'general')).toEqual([])
   })
 
-  it('名单跟着干活方式走：改成分工明确，参与的人（除了主脑）是子代理；改回来，主脑和子代理是参与的人', () => {
+  it('名单跟着干活方式走：改成代理模式，参与的人（除了主脑）是子代理；改回来，主脑和子代理是参与的人', () => {
     const s = store()
     s.setParticipants(WS, ['a_alice', 'a_bob'])
     s.setLead(WS, 'a_alice')
@@ -176,7 +176,7 @@ describe('ChatStore：灵感激荡挑参与的 AI', () => {
     expect(s.participants(WS)).toBeUndefined()
   })
 
-  it('灵感激荡时的话，改成分工明确以后没选中的成员还是看不到', () => {
+  it('灵感激荡时的话，改成代理模式以后没选中的成员还是看不到', () => {
     const s = store()
     s.setParticipants(WS, ['a_alice', 'a_bob'])
     s.send(ALICE, { text: '只给参与的人看' }, WS)
@@ -345,14 +345,22 @@ describe('经过 Bridge 和 MCP：灵感激荡挑参与的 AI', () => {
     expect((await call(d.c, 'chat_read', { channel: ws })).data.messages.map((m: { text: string }) => m.text)).toEqual(['@Dave 这个仓库你先别动'])
   })
 
-  it('加进来的 AI 读得到之前的讨论', async () => {
+  it('加进来的 AI 默认不推加入前旧讨论，但原本有频道权限时可主动翻公开历史（T-47 / #1018）', async () => {
     bridge.setChatParticipants(ws, [a.agent.id, b.agent.id])
+    await drain()
     await call(a.c, 'chat_send', { channel: ws, text: '方案一：先做首页' })
     bridge.setChatParticipants(ws, [a.agent.id, b.agent.id, cc.agent.id])
-    expect((await call(cc.c, 'chat_read', { channel: ws })).data.messages.map((m: { text: string }) => m.text)).toEqual(['方案一：先做首页'])
+    const joinNotice = (await call(cc.c, 'whoami')).notices
+    expect(joinNotice).toContain('加入前的消息不会算未读；需要背景时可主动查你有权看的历史')
+    expect((await call(cc.c, 'chat_read', { channel: ws })).data.messages).toEqual([])
+    expect((await call(cc.c, 'chat_read', { channel: ws, after: 0, mark_read: false })).data.messages.map((m: { text: string }) => m.text)).toEqual([
+      '方案一：先做首页'
+    ])
+    await call(a.c, 'chat_send', { channel: ws, text: '方案二：接着做列表' })
+    expect((await call(cc.c, 'chat_read', { channel: ws })).data.messages.map((m: { text: string }) => m.text)).toEqual(['方案二：接着做列表'])
   })
 
-  it('改成分工明确再改回来：名单跟着走，通知里说清谁在里面', async () => {
+  it('改成代理模式再改回来：名单跟着走，通知里说清谁在里面', async () => {
     bridge.setChatParticipants(ws, [a.agent.id, b.agent.id])
     bridge.setChatLead(ws, a.agent.id)
     expect(info()).toMatchObject({ leadId: a.agent.id, subIds: [b.agent.id] })
@@ -366,12 +374,12 @@ describe('经过 Bridge 和 MCP：灵感激荡挑参与的 AI', () => {
     expect((await call(cc.c, 'whoami')).notices).toContain('没有你')
   })
 
-  it('校验：分工明确的频道不能挑；空名单、不存在的 AI 报错，什么都不改', () => {
+  it('校验：代理模式的频道不能挑；空名单、不存在的 AI 报错，什么都不改', () => {
     expect(() => bridge.setChatParticipants(ws, [])).toThrow(/至少选一个/)
     expect(() => bridge.setChatParticipants(ws, ['no-such-agent'])).toThrow(/不存在/)
     expect(info().partIds).toBeUndefined()
     bridge.setChatLead(ws, a.agent.id)
-    expect(() => bridge.setChatParticipants(ws, [b.agent.id])).toThrow(/分工明确/)
+    expect(() => bridge.setChatParticipants(ws, [b.agent.id])).toThrow(/代理模式/)
   })
 
   it('参与的 AI 被吊销：名单里没有它了', async () => {
@@ -390,7 +398,7 @@ describe('界面：参与的 AI', () => {
   const state = (extra: Record<string, unknown> = {}): BridgeState =>
     ({ agents, chat: { unread: 0, mentions: 0, channels: [{ id: WS, name: 'demo', unread: 0, mentions: 0, lastTs: 0, ...extra }] } }) as unknown as BridgeState
 
-  it('partsOf：没挑过是都参与；挑过只算名单里还在的；分工明确没有', () => {
+  it('partsOf：没挑过是都参与；挑过只算名单里还在的；代理模式没有', () => {
     expect(partsOf(state(), WS, agents)).toEqual({ picked: false, ids: ['a_alice', 'a_bob', 'a_carol'] })
     expect(partsOf(state({ partIds: ['a_carol', 'a_gone', 'a_alice'] }), WS, agents)).toEqual({ picked: true, ids: ['a_alice', 'a_carol'] })
     expect(partsOf(state({ leadId: 'a_alice' }), WS, agents)).toBeUndefined()

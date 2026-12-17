@@ -82,6 +82,8 @@ describe('画布', () => {
 
     const made = data(await c.callTool({ name: 'canvas_note', arguments: { text: '这块我在改，先别动', near: 'Bob', color: 'yellow' } }))
     expect(made.id).toMatch(/^n_/)
+    // 回显贴上的内容，不用再 canvas_read 核对
+    expect(made).toMatchObject({ text: '这块我在改，先别动', color: 'yellow', near: 'Bob' })
     const doc = bridge.canvasGet(wsId)
     expect(doc.notes[0]).toMatchObject({ id: made.id, text: '这块我在改，先别动', by: alice.id, byName: 'Alice', color: 'yellow', near: bob.id })
 

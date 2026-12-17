@@ -1,5 +1,5 @@
 // One task, one line: every task carries its own conversation; dispatch, delivery and review are recorded in it, and it is readable and writable from the task page.
-// Usage (repo root, ELECTRON_RUN_AS_NODE unset): node scripts/verify-task-threads.mjs <out dir> [screenshot dir]
+// Usage (repo root, ELECTRON_RUN_AS_NODE unset): node scripts/verify-tafixture_key_threads.mjs <out dir> [screenshot dir]
 // Isolated: temp data dir, random port, no tunnel. Kills only the Electron tree it started.
 import { spawn } from 'node:child_process'
 import fs from 'node:fs'
@@ -84,7 +84,7 @@ async function main() {
   const lines = () => desk.ev(`window.bridge.getState().then((s) => (s.chat.taskThreads ?? []).map((c) => ({ id: c.id, ws: c.workspaceId ?? null, title: c.thread?.title ?? null, task: c.task ?? null, unread: c.unread })))`)
   const chat = () => desk.ev(`window.bridge.getState().then((s) => ({ ids: s.chat.channels.map((c) => c.id), unread: s.chat.unread }))`)
   const msgs = (channel) => desk.ev(`window.bridge.listGroupChat({ channel: ${JSON.stringify(channel)}, limit: 200 }).then((l) => l.map((m) => ({ kind: m.kind ?? null, from: m.from.name, text: m.text })))`)
-  const pane = () => desk.ev(`(() => { const p = [...document.querySelectorAll('main [data-task-thread-pane]')].find((x) => x.offsetParent !== null); return p ? { channel: p.getAttribute('data-task-thread-pane'), text: p.innerText, events: p.querySelectorAll('[data-chat-event]').length, cards: p.querySelectorAll('[data-change-card]').length, composer: !!p.querySelector('textarea') } : null })()`)
+  const pane = () => desk.ev(`(() => { const p = [...document.querySelectorAll('main [data-tafixture_key_thread-pane]')].find((x) => x.offsetParent !== null); return p ? { channel: p.getAttribute('data-tafixture_key_thread-pane'), text: p.innerText, events: p.querySelectorAll('[data-chat-event]').length, cards: p.querySelectorAll('[data-change-card]').length, composer: !!p.querySelector('textarea') } : null })()`)
   const rowJs = (label) => `[...document.querySelectorAll('aside div.cursor-pointer')].filter((x) => x.offsetParent !== null && x.innerText.includes(${JSON.stringify(label)}))[0]`
   const clickSide = (label) => desk.ev(`(() => { const r = ${rowJs(label)}; if (!r) return false; r.scrollIntoView({ block: 'center' }); r.click(); return true })()`)
   const idsOf = async (x) => { const r = await x.call('chat_channels'); return Array.isArray(r.data) ? r.data : [] }
@@ -140,9 +140,9 @@ async function main() {
   const d1 = await A.call('task_update', { task: 'T-1', workspace: ALPHA, status: 'done', result: '登录页按钮对齐了，只改了 keep.txt' })
   const p4 = await waitFor(async () => { const p = await pane(); return p && p.text.includes('只改了 keep.txt') ? p : null })
   check('4 the delivery shows up in the open page with its text, after the user\'s message', !d1.isError && p4 && p4.text.includes('注册页先别动') && p4.text.indexOf('注册页先别动') < p4.text.indexOf('只改了 keep.txt') && (p4.text.includes('做完了') || p4.text.includes('已完成')), p4?.text?.slice(0, 800))
-  await shot('task-thread.png')
+  await shot('tafixture_key_thread.png')
   const rd = await A.call('chat_read', { channel: LINE })
-  check('4 Alice reads the line: events are marked as such', rd.raw.includes('"event": true') && rd.raw.includes('注册页先别动'), rd.raw.slice(0, 400))
+  check('4 Alice reads the line: events are marked as such', /"event":\s*true/.test(rd.raw) && rd.raw.includes('注册页先别动'), rd.raw.slice(0, 400))
   const main4 = await A.call('chat_read', { channel: `ws:${ALPHA}` })
   check('4 nothing of this went into the project\'s main chat', !main4.raw.includes('注册页') && !main4.raw.includes('创建了任务'), main4.raw.slice(0, 300))
 
@@ -179,11 +179,11 @@ async function main() {
   // rows under the project only: the rows in 最近 carry a second line (project name and time)
   const count = () => desk.ev(`[...document.querySelectorAll('aside div.cursor-pointer')].filter((x) => x.offsetParent !== null && /^批量会话 \\d+$/.test(x.innerText.trim())).length`)
   const n7 = await count()
-  check('7 nine conversations: six are listed, the rest sit behind「还有 3 个会话」', n7 === 6 && String(s).includes('还有 3 个会话'), [n7, String(s).slice(0, 500)])
-  await clickSide('还有 3 个会话')
+  check('7 nine conversations: six are listed, the rest sit behind「还有 3 个群聊」', n7 === 6 && String(s).includes('还有 3 个群聊'), [n7, String(s).slice(0, 500)])
+  await clickSide('还有 3 个群聊')
   await sleep(400)
   s = await side()
-  check('7 one click shows all nine, with「收起会话」to fold them again', (await count()) === 9 && String(s).includes('收起会话'), [await count(), String(s).slice(0, 500)])
+  check('7 one click shows all nine, with「收起群聊」to fold them again', (await count()) === 9 && String(s).includes('收起群聊'), [await count(), String(s).slice(0, 500)])
   for (const x of [A, B]) await x.close().catch(() => undefined)
 }
 main()

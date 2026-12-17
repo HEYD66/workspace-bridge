@@ -78,10 +78,3 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
-
-## 千面 Facet
-
-- 项目：https://github.com/HEYD66/facet
-- 迁入版本：提交 fbf3a8f（v0.2.24，2026-11-11）
-- 协议：MIT
-- 迁入文件：`src/main/facet/` 下的 12 个指纹与环境模块文件（详见 `src/main/facet/README.md`）。

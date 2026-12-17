@@ -6,11 +6,12 @@ import path from 'node:path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { Bridge } from '../src/core/bridge'
 import { MACHINE_WORKSPACE_ID } from '../src/core/config'
+import { taskThreadChannel } from '../src/core/taskThread'
 
 let base: string
 let bridge: Bridge
 let wsId: string
-let notices: { agentId: string; text: string; workspaceId?: string }[]
+let notices: { agentId: string; text: string; channel?: string }[]
 let changed: (string | undefined)[]
 
 beforeEach(() => {
@@ -21,7 +22,8 @@ beforeEach(() => {
   wsId = bridge.getState().activeWorkspaceId!
   notices = []
   changed = []
-  bridge.on('notice', (agentId: string, text: string, workspaceId?: string) => notices.push({ agentId, text, workspaceId }))
+  // 第 4 个参数：通知属于哪条线（关于某条任务的是那条任务的线 ws:<工作区>.c_t<任务>，本机代理按它分会话）
+  bridge.on('notice', (agentId: string, text: string, channel?: string) => notices.push({ agentId, text, channel }))
   bridge.on('changed', (kind: string, workspaceId?: string) => kind === 'tasks' && changed.push(workspaceId))
 })
 
@@ -67,7 +69,7 @@ describe('任务页看「整台电脑」的任务板', () => {
     const t = bridge.createTask({ title: '看一眼磁盘', assigneeId: maya.id }, MACHINE_WORKSPACE_ID)
     // 用户派的：AI 做完直接完成，不用审查
     expect(t.managedBy).toBe('user')
-    expect(notices).toEqual([expect.objectContaining({ agentId: maya.id, workspaceId: MACHINE_WORKSPACE_ID, text: expect.stringContaining('看一眼磁盘') })])
+    expect(notices).toEqual([expect.objectContaining({ agentId: maya.id, channel: taskThreadChannel(MACHINE_WORKSPACE_ID, t.id), text: expect.stringContaining('看一眼磁盘') })])
     bridge.assignTask(t.id, arena.id, MACHINE_WORKSPACE_ID)
     expect(notices.filter((n) => n.agentId === arena.id)).toEqual([])
     expect(bridge.listTasks(MACHINE_WORKSPACE_ID)[0].assigneeId).toBe(arena.id)

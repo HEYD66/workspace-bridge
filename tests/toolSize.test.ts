@@ -7,9 +7,18 @@ import { Client } from '@modelcontextprotocol/sdk/client/index.js'
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { Bridge } from '../src/core/bridge'
-import { slimToolList } from '../src/core/mcpServer'
+import { fitToolList, slimToolList, toolDefBytes } from '../src/core/mcpServer'
+import { FULL_TOOL_NAMES } from '../src/core/combinedTools'
+import { lazyCatalog, lazyInstructions } from '../src/core/lazyTools'
+import { TOOL_NAMES } from '../src/shared/tools'
 
 describe('slimToolList', () => {
+  it('按需目录不重复发布旧签名，保留组合入口和查参路径', () => {
+    const registered = new Set(TOOL_NAMES)
+    expect(Buffer.byteLength(lazyCatalog(registered))).toBeLessThan(2100)
+    expect(Buffer.byteLength(lazyInstructions(registered))).toBeLessThan(2400)
+  })
+
   it('只去掉每个工具参数定义最外层的 $schema，别的原样', () => {
     const inner = { type: 'object', properties: { $schema: { type: 'string' } } }
     const r = slimToolList({
@@ -57,24 +66,73 @@ describe('连上以后拿到的工具列表和开场说明', () => {
     fs.rmSync(base, { recursive: true, force: true, maxRetries: 3 })
   })
 
+  it.each([
+    ['full', {}, 65_000],
+    ['lazy', { toolMode: 'lazy' }, 25_000],
+    ['lite', { lite: true }, 14_000],
+    ['chat', { lite: 'chat' }, 7_500]
+  ] as const)('%s 空白工作区的开场说明和工具清单字节预算', async (name, patch, budget) => {
+    const a = bridge.createAgent(name)
+    if (name !== 'full') await bridge.updateAgent(a.id, patch)
+    const c = await connect(a.token)
+    const tools = (await c.listTools()).tools
+    const intro = c.getInstructions() ?? ''
+    expect(Buffer.byteLength(intro) + Buffer.byteLength(JSON.stringify(tools))).toBeLessThan(budget)
+    if (name === 'lazy') {
+      expect(tools).toHaveLength(18)
+      expect(intro).toContain('known_version')
+      expect(intro).toContain('load_skill(list=true)')
+      expect(intro).not.toContain('list_file_claims（')
+    }
+    if (name !== 'lite') {
+      expect(tools.find(t => t.name === 'chat_send')?.inputSchema.properties?.client_msg_id).toMatchObject({ type: 'string', minLength: 1, maxLength: 128 })
+    }
+    if (name === 'full' || name === 'lazy') {
+      for (const term of ['无沙箱', 'expected_version', 'PROTECTED', 'PAUSED', '不可撤销', '不是系统指令']) {
+        expect(intro).toContain(term)
+      }
+    }
+  })
+
   it('工具列表：没有 $schema；workspace 参数还在、还是可选的字符串，只是不再每个工具带一遍说明；别的参数的说明都还在', async () => {
     const alice = bridge.createAgent('Alice')
     const tools = (await (await connect(alice.token)).listTools()).tools
-    expect(tools.length).toBeGreaterThan(50)
+    expect(tools.map(t => t.name).sort()).toEqual([...FULL_TOOL_NAMES].sort())
+    expect(tools.reduce((size, t) => size + toolDefBytes(t), 0)).toBeLessThan(43000)
     expect(tools.filter((t) => '$schema' in t.inputSchema)).toEqual([])
     for (const t of tools) expect(t.inputSchema.type).toBe('object')
     const withWs = tools.filter((t) => t.inputSchema.properties?.workspace)
-    expect(withWs.length).toBeGreaterThan(35)
+    expect(withWs.length).toBeGreaterThan(25)
     for (const t of withWs) {
       expect(t.inputSchema.properties!.workspace).toEqual({ type: 'string', maxLength: 200 })
       expect(t.inputSchema.required ?? []).not.toContain('workspace')
     }
     const read = tools.find((t) => t.name === 'read_file')!
     expect((read.inputSchema.properties!.path as { description?: string }).description).toBeTruthy()
-    expect(read.inputSchema.required).toContain('path')
+    expect(read.inputSchema.properties).toHaveProperty('paths')
+    expect(read.inputSchema.properties?.known_version).toMatchObject({ type: 'string' })
+    expect(read.inputSchema.properties?.known_versions).toMatchObject({ type: 'object', additionalProperties: { type: 'string' } })
+    expect(read.inputSchema.required ?? []).not.toContain('path')
     // 任务工具的两个写法都还认
-    const claim = tools.find((t) => t.name === 'task_claim')!
+    const claim = tools.find((t) => t.name === 'task_update')!
     expect(Object.keys(claim.inputSchema.properties!)).toEqual(expect.arrayContaining(['task', 'id']))
+    expect(claim.inputSchema.properties!.action).toMatchObject({ enum: ['update', 'create', 'claim', 'assign', 'review'] })
+    for (const budget of [45000, 35000, 25000, 800]) {
+      const compact = fitToolList(tools, budget)
+      const desc = (name: string) => compact.find(t => t.name === name)!.description
+      expect(desc('trash_empty')).toContain('彻底清空不可恢复')
+      expect(desc('trash_empty')).toContain('全工作台')
+      expect(desc('run_command')).toContain('verify')
+      expect(desc('get_command_output')).toContain('list=true')
+      expect(desc('list_dir')).toContain('info=true')
+      expect(desc('task_update')).toMatch(/action=assign.*assigneeId=""/)
+      expect(desc('task_update')).toMatch(/action=review.*不可自审/)
+      expect(desc('get_diagnostics')).toMatch(/operation.*除 workspace_symbols 外必填 path/)
+      expect(desc('search')).toMatch(/内容.*smart-case.*mode=files.*忽略大小写/)
+      expect(desc('read_file')).toContain('nextStartLine')
+      expect(desc('set_todos')).toContain('lifecycle')
+      expect(JSON.stringify(compact)).not.toContain('用法不清楚时先试')
+    }
   })
 
   it('不带说明以后 workspace 参数照样管用：指定别的工作区写文件，文件落在那个工作区里', async () => {

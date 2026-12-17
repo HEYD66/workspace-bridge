@@ -2,7 +2,7 @@ import { ArrowLeftRight, Check, Download, FileArchive, FileText, FolderOpen, Loa
 import { Component, useEffect, useMemo, useState, type ReactNode } from 'react'
 import type { BridgeState, SkillDetail, SkillImportPreview, SkillImportResult, SkillInfo, SkillInput } from '../../../shared/api'
 import { useContextMenu } from '../components/ContextMenu'
-import { Badge, Button, Card, ConfirmButton, cx, EmptyState, Field, Input, PanelHeader, TextArea } from '../components/ui'
+import { Badge, Button, Card, ConfirmButton, cx, EmptyState, Field, InfoTip, Input, PanelHeader, TextArea } from '../components/ui'
 import { WorkspaceTag } from '../components/WorkspaceSwitcher'
 import { errText, formatBytes, timeAgo } from '../lib/format'
 import { skillMenu } from '../lib/menus'
@@ -160,7 +160,15 @@ function SkillListInner({ state, skills, loading, error, selected, onSelect, onR
 
   return (
     <div className="flex h-full flex-col">
-      <PanelHeader title="技能">
+      <PanelHeader
+        title="技能"
+        info={
+          <>
+            <div>技能是一份写给 AI 的操作说明（SKILL.md），AI 按描述决定什么时候加载。放进来就生效，AI 写入的也一样，不用你启用；不想要的可以停用或删除。</div>
+            <div>项目级放在 {'<工作区>/.bridge/skills/<名字>/'}，只在这个工作区可用，同名时优先。用户级放在 {'~/.workspace-bridge/skills/<名字>/'}，所有工作区共用。</div>
+          </>
+        }
+      >
         {!showPicker && <WorkspaceTag state={state} />}
         <Button size="sm" variant="ghost" title="导入现成的技能包：文件夹，或 .zip / .skill 文件" onClick={() => onSelect('import')}>
           <Download size={13} /> 导入
@@ -170,7 +178,7 @@ function SkillListInner({ state, skills, loading, error, selected, onSelect, onR
         </Button>
       </PanelHeader>
       {showPicker && (
-        <div className="space-y-1 px-3 pb-2">
+        <div className="flex items-center gap-1.5 px-3 pb-2">
           <select
             aria-label="看哪个工作区的技能"
             title="看哪个工作区的技能。只换技能页显示的内容，工作台的当前工作区不变"
@@ -180,7 +188,7 @@ function SkillListInner({ state, skills, loading, error, selected, onSelect, onR
               // 项目级技能各工作区不通用，选中的作废
               navigate({ section: 'skills', id: undefined })
             }}
-            className="h-7 w-full rounded-md border border-line bg-canvas px-2 text-xs text-fg outline-none focus:border-accent"
+            className="h-7 min-w-0 flex-1 rounded-md border border-line bg-canvas px-2 text-xs text-fg outline-none focus:border-accent"
           >
             {!state.activeWorkspaceId && <option value="">没有工作区（只有用户级技能）</option>}
             {options.map((o) => (
@@ -190,11 +198,7 @@ function SkillListInner({ state, skills, loading, error, selected, onSelect, onR
               </option>
             ))}
           </select>
-          {viewing && viewed && (
-            <div className="text-[11px] leading-relaxed text-faint">
-              正在看「{viewed.name}」的技能{viewed.kind === 'machine' ? '（工作台切不到整台电脑，它的技能在这里看）' : ''}。工作台的当前工作区没有变
-            </div>
-          )}
+          <InfoTip label="说明：看哪个工作区的技能">项目级技能按工作区分开放，在这里换着看。只换技能页显示的内容，工作台的当前工作区不变。工作台切不到「整台电脑」，它的技能也在这里看。</InfoTip>
         </div>
       )}
       {error && (
@@ -338,7 +342,7 @@ function SkillMainInner({ state, skills, id, onSelect, onChanged, workspaceId }:
   )
 }
 
-function ReviewCard({ tone, title, children }: { tone: 'warn' | 'bad' | 'plain'; title: ReactNode; children: ReactNode }) {
+function ReviewCard({ tone, title, info, children }: { tone: 'warn' | 'bad' | 'plain'; title: ReactNode; info?: ReactNode; children: ReactNode }) {
   return (
     <div
       className={cx(
@@ -348,7 +352,10 @@ function ReviewCard({ tone, title, children }: { tone: 'warn' | 'bad' | 'plain';
         tone === 'plain' && 'border-line bg-panel'
       )}
     >
-      <div className={cx('text-[13px] font-medium', tone === 'warn' ? 'text-warn' : tone === 'bad' ? 'text-bad' : 'text-fg')}>{title}</div>
+      <div className={cx('text-[13px] font-medium', tone === 'warn' ? 'text-warn' : tone === 'bad' ? 'text-bad' : 'text-fg')}>
+        {title}
+        {info && <InfoTip className="ml-1">{info}</InfoTip>}
+      </div>
       {children}
     </div>
   )
@@ -518,8 +525,7 @@ function SkillDetailPane({
       {view.shadowed && <div className="text-xs text-warn">工作区里有同名的项目技能，项目级优先，AI 看不到这一条用户技能。</div>}
 
       {view.status === 'disabled' && (
-        <ReviewCard tone="plain" title="你停用了这个技能：AI 看不到它">
-          <div className="text-xs leading-relaxed text-muted">重新启用后{whoCanLoad(view.scope, wsView)} 都能加载这个技能的说明。</div>
+        <ReviewCard tone="plain" title="你停用了这个技能：AI 看不到它" info={`重新启用后${whoCanLoad(view.scope, wsView)} 都能加载这个技能的说明。`}>
           <Button variant="primary" disabled={!!busy} onClick={enable}>
             {busy === 'enable' ? <Loader2 size={13} className="animate-spin" /> : <Power size={13} />} 启用
           </Button>
@@ -527,11 +533,8 @@ function SkillDetailPane({
       )}
 
       {view.status === 'enabled' && (
-        <ReviewCard tone="plain" title={`生效中：${whoCanLoad(view.scope, wsView)} 都能加载这个技能的说明`}>
-          <div className="text-xs leading-relaxed text-muted">
-            {view.origin === 'agent' ? `这是 ${view.installedBy ?? '某个 AI'} 写入的，写入后直接生效，没有经过你审阅。` : ''}
-            文件之后被改动也继续生效。不想让 AI 用它就点停用，或者直接删除。
-          </div>
+        <ReviewCard tone="plain" title={`生效中：${whoCanLoad(view.scope, wsView)} 都能加载这个技能的说明`} info="文件之后被改动也继续生效。不想让 AI 用它就点停用，或者直接删除。">
+          {view.origin === 'agent' && <div className="text-xs leading-relaxed text-muted">{`这是 ${view.installedBy ?? '某个 AI'} 写入的，写入后直接生效，没有经过你审阅。`}</div>}
           <Button disabled={!!busy} onClick={disable}>
             {busy === 'disable' ? <Loader2 size={13} className="animate-spin" /> : <PowerOff size={13} />} 停用
           </Button>
@@ -721,19 +724,16 @@ function SkillEditor({
     <div className="mx-auto max-w-3xl space-y-5 p-6">
       <div className="flex items-center gap-2">
         <Badge color="#58a6ff">{detail ? `编辑技能 ${detail.name}` : '新技能'}</Badge>
-        {detail && <span className="text-xs text-faint">只改 SKILL.md，目录里的其他文件不动</span>}
+        {detail && <InfoTip>只改 SKILL.md，目录里的其他文件不动。</InfoTip>}
       </div>
       <Field
         label="范围"
-        hint={
+        info={
           detail
-            ? '范围在技能详情页里改（「范围」那一行的「挪到」）'
-            : noWorkspace
-              ? '没选工作区，只能建用户技能'
-              : scope === 'project'
-                ? `只在${where}可用：${workspaceId && wsView ? wsView.root : '<工作区>'}/.bridge/skills/<名字>/，和用户技能同名时优先`
-                : '所有工作区都能用：~/.workspace-bridge/skills/<名字>/'
+            ? '范围在技能详情页里改（「范围」那一行的「挪到」）。'
+            : `项目技能放在 ${workspaceId && wsView ? wsView.root : '<工作区>'}/.bridge/skills/<名字>/，和用户技能同名时优先。用户技能放在 ~/.workspace-bridge/skills/<名字>/。`
         }
+        hint={detail ? undefined : noWorkspace ? '没选工作区，只能建用户技能' : scope === 'project' ? `只在${where}可用` : '所有工作区都能用'}
       >
         {detail ? (
           <div>
@@ -745,16 +745,16 @@ function SkillEditor({
           </div>
         )}
       </Field>
-      <Field label="名字" hint={detail ? '名字就是目录名，建好后不能改' : '小写字母、数字、- 和 _，以字母或数字开头，最长 64 个字符；也是目录名，建好后不能改'}>
+      <Field label="名字" info={detail ? '名字就是目录名，建好后不能改。' : '小写字母、数字、- 和 _，以字母或数字开头，最长 64 个字符。名字也是目录名，建好后不能改。'}>
         <Input value={name} disabled={!!detail} onChange={(e) => setName(e.target.value)} placeholder="如：code-review" className="font-mono disabled:opacity-60" />
         {!detail && trimmed && !nameOk && <div className="text-[11px] text-bad">名字只能用小写字母、数字、- 和 _，以字母或数字开头，最长 64 个字符</div>}
         {duplicate && <div className="text-[11px] text-bad">这个范围里已经有叫 {trimmed} 的技能了，去列表里编辑它</div>}
         {shadows && <div className="text-[11px] text-warn">有同名的用户技能，建好后项目技能优先，那条用户技能在这个工作区会被遮住</div>}
       </Field>
-      <Field label="描述" hint="一句话说清楚什么时候该用它，AI 按这句话决定要不要加载">
+      <Field label="描述" info="一句话说清楚什么时候该用它，AI 按这句话决定要不要加载。">
         <Input value={description} onChange={(e) => setDescription(e.target.value)} placeholder="如：审查代码改动时使用，按团队规范逐项检查" />
       </Field>
-      <Field label="正文" hint="Markdown。AI 加载技能时读到的就是这部分；开头的 frontmatter 由名字和描述自动生成">
+      <Field label="正文" info="用 Markdown 写。AI 加载技能时读到的就是这部分；开头的 frontmatter 由名字和描述自动生成。">
         <TextArea rows={18} value={body} onChange={(e) => setBody(e.target.value)} placeholder={'## 什么时候用\n\n## 步骤\n1. …'} className="font-mono text-[12.5px]" />
       </Field>
       {editedOutside && <div className="text-xs text-warn">SKILL.md 在你编辑时被改动过，保存会覆盖那些改动</div>}
@@ -934,7 +934,12 @@ function SkillImporter({
             </div>
           ))}
         </Card>
-        {done > 0 && <div className="text-xs leading-relaxed text-muted">导入的技能放在{scope === 'project' ? `${where}的项目级` : '用户级'}，已经生效，{whoCanLoad(scope, wsView)} 都能加载。点名字可以打开查看{otherTarget ? '（技能页会切到那个工作区）' : ''}；放在哪里之后可以在技能详情的「范围」那一行改。</div>}
+        {done > 0 && (
+          <div className="text-xs leading-relaxed text-muted">
+            导入的技能放在{scope === 'project' ? `${where}的项目级` : '用户级'}，已经生效，{whoCanLoad(scope, wsView)} 都能加载。
+            <InfoTip className="ml-1">点名字可以打开查看{otherTarget ? '（技能页会切到那个工作区）' : ''}。放在哪里之后可以在技能详情的「范围」那一行改。</InfoTip>
+          </div>
+        )}
         <div className="flex gap-2">
           <Button
             onClick={() => {
@@ -956,16 +961,12 @@ function SkillImporter({
     <div className="mx-auto max-w-3xl space-y-5 p-6">
       <div className="flex items-center gap-2">
         <Badge color="#58a6ff">导入技能包</Badge>
-        <span className="text-xs text-faint">把现成的技能（含 SKILL.md 的文件夹）复制进技能目录</span>
+        <InfoTip>把现成的技能（含 SKILL.md 的文件夹）复制进技能目录。</InfoTip>
       </div>
 
       <Field
         label="从哪里导入"
-        hint={
-          preview
-            ? undefined
-            : '文件夹：它本身是一个技能（里面有 SKILL.md），或者里面装着好几个技能，都可以。压缩包：.zip 或 .skill，最大 50 MB。这一步只是读出里面有哪些技能，不会写任何东西'
-        }
+        info="文件夹：它本身是一个技能（里面有 SKILL.md），或者里面装着好几个技能，都可以。压缩包：.zip 或 .skill，最大 50 MB。选完只是读出里面有哪些技能，不会写任何东西。"
       >
         {pickButtons}
         {preview && (
@@ -979,13 +980,8 @@ function SkillImporter({
         <>
           <Field
             label="导入到"
-            hint={
-              noWorkspace
-                ? '没有工作区，只能导入成用户技能'
-                : scope === 'project'
-                  ? `只在${where}可用：${wsView ? wsView.root : '<工作区>'}/.bridge/skills/<名字>/，和用户技能同名时优先`
-                  : '所有工作区都能用：~/.workspace-bridge/skills/<名字>/'
-            }
+            info={`项目技能放在 ${wsView ? wsView.root : '<工作区>'}/.bridge/skills/<名字>/，和用户技能同名时优先。用户技能放在 ~/.workspace-bridge/skills/<名字>/。`}
+            hint={noWorkspace ? '没有工作区，只能导入成用户技能' : scope === 'project' ? `只在${where}可用` : '所有工作区都能用'}
           >
             <div className="flex flex-wrap items-center gap-2">
               <ScopePicker value={scope} onChange={setScope} projectDisabled={noWorkspace} where={where} />
@@ -1060,7 +1056,8 @@ function SkillImporter({
           )}
 
           <div className="text-xs leading-relaxed text-muted">
-            导入后直接生效，{whoCanLoad(scope, wsView)} 都能加载。技能是写给 AI 的操作说明，含脚本的还能让 AI 用 run_command 运行，来路不明的技能包先看过内容再导入。
+            导入后直接生效，{whoCanLoad(scope, wsView)} 都能加载。来路不明的技能包先看过内容再导入。
+            <InfoTip className="ml-1">技能是写给 AI 的操作说明，AI 会照着做；含脚本的还能让 AI 用 run_command 运行里面的脚本。</InfoTip>
           </div>
           {needWorkspace && <div className="text-xs text-bad">项目技能要先在顶栏选工作区</div>}
         </>
